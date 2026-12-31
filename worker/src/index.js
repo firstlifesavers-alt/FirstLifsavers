@@ -1,6 +1,7 @@
 // First LifeSavers portal — Cloudflare Worker backend.
 // Plain JavaScript, no dependencies. Implements API-CONTRACT.md exactly.
-// Bindings: DB (D1), PROOFS (R2). Vars: ALLOWED_ORIGINS, EMAIL_FROM,
+// Bindings: DB (D1). Proof uploads are stored chunked in D1, so no R2
+// bucket (and no paid plan) is needed. Vars: ALLOWED_ORIGINS, EMAIL_FROM,
 // ADMIN_EMAIL, PORTAL_URL. Secrets: SETUP_CODE, RESEND_API_KEY.
 
 const PBKDF2_ITERATIONS = 100000; // Cloudflare WebCrypto caps PBKDF2 at 100k.
@@ -746,6 +747,38 @@ function validateTypeFields(body, partial) {
   return out;
 }
 
+
+// Proof files live in D1 (proof_files table), base64 in chunks, so the whole
+// system stays on free tiers with no R2 bucket. Chunk size keeps each row
+// well under D1 row limits.
+const PROOF_CHUNK_CHARS = 400000;
+
+async function putProof(env, key, arrayBuffer) {
+  const bytes = new Uint8Array(arrayBuffer);
+  let bin = '';
+  const step = 32768;
+  for (let i = 0; i < bytes.length; i += step) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+  }
+  const b64 = btoa(bin);
+  await run(env, 'DELETE FROM proof_files WHERE key = ?', key);
+  for (let i = 0, idx = 0; i < b64.length; i += PROOF_CHUNK_CHARS, idx++) {
+    await run(env,
+      'INSERT INTO proof_files (key, chunk_index, data) VALUES (?, ?, ?)',
+      key, idx, b64.slice(i, i + PROOF_CHUNK_CHARS));
+  }
+}
+
+async function getProof(env, key) {
+  const rows = await all(env,
+    'SELECT data FROM proof_files WHERE key = ? ORDER BY chunk_index', key);
+  if (!rows.length) return null;
+  const bin = atob(rows.map((r) => r.data).join(''));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
 // ------------------------------------------------------------- qualifications
 
 async function handleSubmitQualification(env, user, request) {
@@ -778,7 +811,6 @@ async function handleSubmitQualification(env, user, request) {
   if (proof.type && proof.type !== 'application/octet-stream' && proof.type !== expectedMime) {
     fail(400, 'Proof must be a PDF, JPG, PNG, or WebP file');
   }
-  if (!env.PROOFS) fail(500, 'Proof storage is not configured');
 
   const ts = nowIso();
   const safeName = proof.name.replace(/[^A-Za-z0-9._-]/g, '_').slice(-100);
@@ -792,9 +824,7 @@ async function handleSubmitQualification(env, user, request) {
   const qualId = lastIdOf(res);
   const key = `qualifications/${qualId}/${safeName}`;
   try {
-    await env.PROOFS.put(key, await proof.arrayBuffer(), {
-      httpMetadata: { contentType: expectedMime },
-    });
+    await putProof(env, key, await proof.arrayBuffer());
   } catch (err) {
     await run(env, 'DELETE FROM qualifications WHERE id = ?', qualId);
     throw err;
@@ -834,20 +864,16 @@ async function handleProofDownload(env, id, corsHeaders) {
   const q = await one(env, 'SELECT * FROM qualifications WHERE id = ?', id);
   if (!q) fail(404, 'Qualification not found');
   if (!q.proof_key) fail(404, 'No proof file for this qualification');
-  if (!env.PROOFS) fail(500, 'Proof storage is not configured');
-  const obj = await env.PROOFS.get(q.proof_key);
-  if (!obj) fail(404, 'Proof file not found');
-  const contentType = q.proof_content_type
-    || (obj.httpMetadata && obj.httpMetadata.contentType)
-    || 'application/octet-stream';
+  const bytes = await getProof(env, q.proof_key);
+  if (!bytes) fail(404, 'Proof file not found');
+  const contentType = q.proof_content_type || 'application/octet-stream';
   const filename = (q.proof_filename || 'proof').replace(/"/g, '');
   const headers = {
     ...corsHeaders,
     'Content-Type': contentType,
     'Content-Disposition': `attachment; filename="${filename}"`,
   };
-  if (obj.body) return new Response(obj.body, { status: 200, headers });
-  return new Response(await obj.arrayBuffer(), { status: 200, headers });
+  return new Response(bytes, { status: 200, headers });
 }
 
 // ------------------------------------------------------------------- students

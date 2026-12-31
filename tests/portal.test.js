@@ -1,6 +1,6 @@
 // Tests for the First LifeSavers portal Worker.
 // Runs the real schema.sql in node:sqlite behind a D1-compatible wrapper,
-// and a Map-backed fake R2. Run: node --test tests/
+// Proof uploads are stored chunked in D1. Run: node --test tests/
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
@@ -54,33 +54,9 @@ function makeFakeD1() {
   };
 }
 
-function makeFakeR2() {
-  const store = new Map();
-  return {
-    _store: store,
-    async put(key, value, options) {
-      const bytes = value instanceof ArrayBuffer
-        ? new Uint8Array(value) : new Uint8Array(value);
-      store.set(key, { bytes, contentType: options?.httpMetadata?.contentType });
-    },
-    async get(key) {
-      const entry = store.get(key);
-      if (!entry) return null;
-      return {
-        httpMetadata: { contentType: entry.contentType },
-        async arrayBuffer() {
-          return entry.bytes.buffer.slice(
-            entry.bytes.byteOffset, entry.bytes.byteOffset + entry.bytes.byteLength);
-        },
-      };
-    },
-  };
-}
-
 function makeEnv(overrides = {}) {
   return {
     DB: makeFakeD1(),
-    PROOFS: makeFakeR2(),
     ALLOWED_ORIGINS: 'https://firstlifesavers.com,https://portal.example.com',
     EMAIL_FROM: 'First LifeSavers <portal@firstlifesavers.com>',
     ADMIN_EMAIL: 'admin@firstlifesavers.com',
@@ -295,9 +271,11 @@ test('qualification proof flow gates certificate issuance; expiry, serial, email
   assert.equal(sub.json.item.status, 'pending');
   assert.equal(sub.json.item.has_proof, true);
   assert.equal(sub.json.item.organization, 'AHA');
-  // Stored in R2 under qualifications/<id>/<filename>.
-  assert.ok([...env.PROOFS._store.keys()]
-    .some((k) => k === `qualifications/${sub.json.item.id}/card.pdf`));
+  // Stored chunked in D1 proof_files under qualifications/<id>/<filename>.
+  const proofRows = env.DB._db.prepare(
+    'SELECT key FROM proof_files WHERE key = ?')
+    .all(`qualifications/${sub.json.item.id}/card.pdf`);
+  assert.ok(proofRows.length >= 1);
 
   // Issuance blocked before approval.
   const blocked = await req(env, 'POST', '/api/certificates', {

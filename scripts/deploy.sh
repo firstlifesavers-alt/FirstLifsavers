@@ -2,17 +2,18 @@
 # Self-running deployment for the First LifeSavers portal.
 #
 # Run by GitHub Actions (.github/workflows/deploy.yml) on every push.
-# It creates the Cloudflare database and proof bucket if they do not exist,
+# It creates the Cloudflare database if it does not exist,
 # applies the schema (idempotent), sets the setup-code secret, deploys the
 # Worker, and writes the deployed API address into docs/config.js.
 #
 # Required environment:
-#   CLOUDFLARE_API_TOKEN   Cloudflare API token (Workers + D1 + R2 edit)
+#   CLOUDFLARE_API_TOKEN   Cloudflare API token (Workers + D1 edit)
 #   CLOUDFLARE_ACCOUNT_ID  Cloudflare account ID
 #   SETUP_CODE             one-time code for creating the first admin
 #
 # Everything here runs on free tiers: GitHub Actions + GitHub Pages,
-# Cloudflare Workers free plan, D1 free tier, R2 free tier.
+# Cloudflare Workers free plan and D1 free tier. No R2, no paid plan:
+# proof uploads are stored chunked in the D1 database itself.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -23,7 +24,6 @@ cd "$ROOT/worker"
 : "${SETUP_CODE:?SETUP_CODE is not set}"
 
 DB_NAME="firstlifesavers-portal"
-BUCKET_NAME="firstlifesavers-proofs"
 
 echo "==> Installing wrangler"
 npm install --global wrangler@4 >/dev/null
@@ -48,18 +48,6 @@ if [ -z "$DB_ID" ]; then
   exit 1
 fi
 echo "    database_id: $DB_ID"
-
-echo "==> Ensuring R2 bucket '$BUCKET_NAME' exists"
-if wrangler r2 bucket list 2>/dev/null | grep -q "$BUCKET_NAME"; then
-  echo "    already exists"
-else
-  if ! wrangler r2 bucket create "$BUCKET_NAME"; then
-    echo "ERROR: could not create R2 bucket. If Cloudflare says 'Please enable R2" >&2
-    echo "through the Cloudflare Dashboard', open dash.cloudflare.com -> R2 Object" >&2
-    echo "Storage and enable R2 (free tier), then re-run this workflow." >&2
-    exit 1
-  fi
-fi
 
 echo "==> Writing wrangler.toml"
 sed "s/REPLACE_WITH_D1_DATABASE_ID/$DB_ID/" wrangler.toml.example > wrangler.toml

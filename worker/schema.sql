@@ -258,3 +258,12 @@ VALUES
 
 INSERT OR IGNORE INTO settings (key, value)
 VALUES ('instructors_can_see_directory', '0');
+
+-- Instructor proof uploads, stored chunked (base64) in D1 so no R2 bucket
+-- or paid plan is needed.
+CREATE TABLE IF NOT EXISTS proof_files (
+  key TEXT NOT NULL,
+  chunk_index INTEGER NOT NULL,
+  data TEXT NOT NULL,
+  PRIMARY KEY (key, chunk_index)
+);

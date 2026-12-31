@@ -1,5 +1,5 @@
 {
-  "description": "First LifeSavers portal backend (Cloudflare Worker + D1 + R2). No dependencies.",
+  "description": "First LifeSavers portal backend (Cloudflare Worker + D1). No dependencies.",
   "name": "firstlifesavers-portal-api",
   "private": true,
   "scripts": {

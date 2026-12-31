@@ -42,7 +42,7 @@ GitHub Pages (this repo, docs/ folder)               Cloudflare (free tier is fi
 │ docs/      static HTML/CSS/JS, no build │  HTTPS   │ Worker  worker/src/index.js  │
 │  index.html   portal app (all logins)   │ ───────► │  API, auth, permissions      │
 │  classes.html public classes page       │          │ D1 database  (all records)   │
-│  config.js    API address (one line)    │          │ R2 bucket    (proof uploads) │
+│  config.js    API address (one line)    │          │ proof uploads stored in D1    │
 └─────────────────────────────────────────┘          │ Resend       (email, optional)│
                                                       └──────────────────────────────┘
 ```
@@ -54,7 +54,7 @@ GitHub Pages (this repo, docs/ folder)               Cloudflare (free tier is fi
 ## Deploy — it runs itself (recommended)
 
 GitHub Actions deploys everything on every push to `main`: it creates the
-Cloudflare database and proof bucket if needed, applies the schema, sets the
+Cloudflare database if needed, applies the schema, sets the
 setup code, deploys the Worker, writes the live API address into
 `docs/config.js`, and enables GitHub Pages from `docs/`.
 
@@ -63,8 +63,9 @@ One-time setup — add three repository secrets in GitHub under
 
 1. `CLOUDFLARE_API_TOKEN` — create at dash.cloudflare.com/profile/api-tokens
    (Create Token → Custom token) with account permissions:
-   Workers Scripts: Edit, D1: Edit, Workers R2 Storage: Edit,
-   Account Settings: Read.
+   Workers Scripts: Edit, D1: Edit, Account Settings: Read.
+   No R2 and no paid plan anywhere: proof uploads are stored in the
+   free D1 database.
 2. `CLOUDFLARE_ACCOUNT_ID` — shown in the Cloudflare dashboard
    (Workers & Pages overview, or in the dashboard URL).
 3. `SETUP_CODE` — a code you invent; you will type it once at
@@ -84,10 +85,9 @@ it deploy. The manual steps below remain as a fallback.
    npm install -g wrangler
    wrangler login
    ```
-3. Create the database and proof-file bucket:
+3. Create the database:
    ```bash
    wrangler d1 create firstlifesavers-portal
-   wrangler r2 bucket create firstlifesavers-proofs
    ```
    The first command prints a `database_id` — copy it.
 4. Set up the config:
@@ -183,7 +183,7 @@ Email uses Resend (resend.com, free tier available):
 
 - `API-CONTRACT.md` — the exact API both sides were built to.
 - `tests/portal.test.js` — 17 automated tests (real schema on SQLite, fake
-  D1/R2): run `node --test "tests/*.test.js"` from the project root.
+  D1): run `node --test "tests/*.test.js"` from the project root.
 - Local dev: `cd worker && cp .dev.vars.example .dev.vars && wrangler dev`,
   point `docs/config.js` at `http://localhost:8787`, serve `docs/`
   with any static server.
