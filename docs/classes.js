@@ -170,5 +170,16 @@
       });
   }
 
+  // Link to the public instructors page only when the admin published it.
+  fetch(API_BASE + "/api/public/instructors")
+    .then(function (res) { return res.json(); })
+    .then(function (data) {
+      if (data && data.published) {
+        document.getElementById("instructors-link").innerHTML =
+          ' · <a href="instructors.html">Our instructors</a>';
+      }
+    })
+    .catch(function () { /* footer link is optional */ });
+
   load();
 })();

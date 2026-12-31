@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Our Instructors — First LifeSavers</title>
+  <meta name="description" content="Meet the First LifeSavers instructors and what they can teach: CPR, AED, First Aid and BLS.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="assets/favicon.svg">
+  <meta name="theme-color" content="#182945">
+</head>
+<body>
+  <!-- Public instructors page: shown only when the admin publishes it.
+       Relative paths only (subfolder-safe). -->
+  <header class="site-header public-header classes-header">
+    <div class="bar">
+      <a class="wordmark" href="classes.html" aria-label="First LifeSavers classes">
+        <img class="brand-mark" src="assets/favicon.svg" alt="" width="34" height="34">
+        <span class="wordmark-text">First LifeSavers<span class="wordmark-sub">Instructors</span></span>
+      </a>
+      <nav class="header-actions" aria-label="Portal">
+        <a class="btn btn-header-ghost" href="classes.html">Upcoming classes</a>
+        <a class="btn btn-login" href="index.html#/login">Log in</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page">
+    <section class="hero">
+      <h1>Our instructors</h1>
+      <p>Meet the First LifeSavers instructors and what each one can teach.</p>
+    </section>
+    <div id="instructors-root" aria-live="polite">
+      <div class="spinner" role="status" aria-label="Loading instructors"></div>
+      <p class="loading-text">Loading instructors…</p>
+    </div>
+  </main>
+
+  <footer class="site-footer">First LifeSavers — CPR / AED / First Aid / BLS training.</footer>
+
+  <script src="config.js"></script>
+  <script src="instructors.js"></script>
+</body>
+</html>

@@ -857,3 +857,10 @@ tr:last-child td { border-bottom: 0; }
   .chat-head { padding: .8rem .9rem .6rem; }
   .chat-time { margin-left: 0; }
 }
+
+/* Public instructors page */
+.instructor-card { margin-bottom: 0; }
+.instructor-head { display: flex; gap: .8rem; align-items: center; margin-bottom: .6rem; }
+.instructor-head h2 { margin: 0; font-size: 1.1rem; }
+.instructor-head p { margin: .15rem 0 0; }
+.instructor-card .badge { margin: 0 .25rem .35rem 0; }

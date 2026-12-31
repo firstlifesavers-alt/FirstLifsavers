@@ -165,6 +165,9 @@ function publicUser(u) {
     certificate_mode: u.certificate_mode,
     token_balance: u.token_balance,
     can_see_directory: !!u.can_see_directory,
+    gender: u.gender || null,
+    show_on_public_page: u.show_on_public_page === undefined
+      ? true : !!u.show_on_public_page,
     created_at: u.created_at,
   };
 }
@@ -347,8 +350,10 @@ async function authenticate(env, request) {
   if (!match) fail(401, 'Authentication required');
   const tokenHash = await sha256Hex(match[1].trim());
   const row = await one(env,
-    `SELECT s.id AS session_id, s.expires_at, u.*
+    `SELECT s.id AS session_id, s.expires_at, u.*,
+            x.gender, x.show_on_public_page
        FROM sessions s JOIN users u ON u.id = s.user_id
+       LEFT JOIN user_extras x ON x.user_id = u.id
       WHERE s.token_hash = ?`, tokenHash);
   if (!row) fail(401, 'Invalid or expired session');
   if (row.expires_at <= nowIso()) {
@@ -375,14 +380,47 @@ function requireRole(user, ...roles) {
   fail(403, 'You do not have access to this');
 }
 
+const USER_SELECT = `
+  SELECT u.*, x.gender, x.show_on_public_page
+    FROM users u LEFT JOIN user_extras x ON x.user_id = u.id`;
+
 async function getUserByEmail(env, email) {
-  return one(env, 'SELECT * FROM users WHERE email = ? COLLATE NOCASE', email);
+  return one(env, `${USER_SELECT} WHERE u.email = ? COLLATE NOCASE`, email);
 }
 async function getUserById(env, id) {
-  return one(env, 'SELECT * FROM users WHERE id = ?', id);
+  return one(env, `${USER_SELECT} WHERE u.id = ?`, id);
 }
 
-async function insertUser(env, { name, email, phone, password, role, status, certificateMode, canSeeDirectory }) {
+function validGender(value, required) {
+  const g = String(value || '').trim().toLowerCase();
+  if (!g) {
+    if (required) fail(400, 'gender is required (male or female)');
+    return null;
+  }
+  if (!['male', 'female'].includes(g)) {
+    fail(400, 'gender must be male or female');
+  }
+  return g;
+}
+
+async function setUserExtras(env, userId, { gender, showOnPublicPage }) {
+  const existing = await one(env,
+    'SELECT * FROM user_extras WHERE user_id = ?', userId);
+  const nextGender = gender !== undefined ? gender : (existing ? existing.gender : null);
+  const nextShow = showOnPublicPage !== undefined
+    ? (showOnPublicPage ? 1 : 0)
+    : (existing ? existing.show_on_public_page : 1);
+  await run(env,
+    `INSERT INTO user_extras (user_id, gender, show_on_public_page, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET
+       gender = excluded.gender,
+       show_on_public_page = excluded.show_on_public_page,
+       updated_at = excluded.updated_at`,
+    userId, nextGender, nextShow, nowIso());
+}
+
+async function insertUser(env, { name, email, phone, password, role, status, certificateMode, canSeeDirectory, gender }) {
   const hash = await hashPassword(password);
   const ts = nowIso();
   try {
@@ -393,7 +431,9 @@ async function insertUser(env, { name, email, phone, password, role, status, cer
        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
       email, name, phone || null, hash, role, status,
       certificateMode || 'tokens', canSeeDirectory ? 1 : 0, ts, ts);
-    return getUserById(env, lastIdOf(res));
+    const newId = lastIdOf(res);
+    if (gender) await setUserExtras(env, newId, { gender });
+    return getUserById(env, newId);
   } catch (err) {
     if (String(err && err.message).includes('UNIQUE')) {
       fail(409, 'An account with this email already exists');
@@ -613,6 +653,7 @@ async function handleSetupFirstAdmin(env, body) {
   const user = await insertUser(env, {
     name: str(body.name), email, phone: str(body.phone), password,
     role: 'admin', status: 'active', certificateMode: 'free', canSeeDirectory: true,
+    gender: validGender(body.gender, false),
   });
   const token = await createSession(env, user.id);
   return [201, { token, user: publicUser(user), item: publicUser(user) }];
@@ -620,6 +661,7 @@ async function handleSetupFirstAdmin(env, body) {
 
 async function handleSignupInstructor(env, body) {
   requireFields(body, ['name', 'email', 'password']);
+  const gender = validGender(body.gender, true);
   const email = validEmail(str(body.email));
   const password = validPassword(body.password);
   if (await getUserByEmail(env, email)) {
@@ -627,7 +669,7 @@ async function handleSignupInstructor(env, body) {
   }
   await insertUser(env, {
     name: str(body.name), email, phone: str(body.phone), password,
-    role: 'instructor', status: 'pending',
+    role: 'instructor', status: 'pending', gender,
   });
   return [201, { message: 'Your instructor account request was received and is awaiting approval.' }];
 }
@@ -779,6 +821,249 @@ async function getProof(env, key) {
   return bytes;
 }
 
+
+// ------------------------------------------------------------- organizations
+// An organization (AHA, Red Cross, ...) can give certain certificate types.
+// A qualification is always "certificate X under organization Y", and the
+// combination must be one the admin allowed for that organization.
+
+async function organizationShape(env, org) {
+  const types = await all(env,
+    `SELECT t.id, t.code, t.name, t.active
+       FROM organization_certificates oc
+       JOIN certificate_types t ON t.id = oc.certificate_type_id
+      WHERE oc.organization_id = ? ORDER BY t.name`, org.id);
+  return {
+    id: org.id, name: org.name, short_name: org.short_name,
+    display_name: org.short_name || org.name,
+    active: !!org.active,
+    certificate_types: types.map((x) => ({
+      id: x.id, code: x.code, name: x.name, active: !!x.active,
+    })),
+    certificate_type_ids: types.map((x) => x.id),
+  };
+}
+
+async function listOrganizations(env, activeOnly) {
+  const rows = await all(env,
+    `SELECT * FROM organizations ${activeOnly ? 'WHERE active = 1' : ''}
+      ORDER BY name COLLATE NOCASE`);
+  const out = [];
+  for (const r of rows) out.push(await organizationShape(env, r));
+  return out;
+}
+
+// Existing qualifications used free-text organization names. If a name does
+// not match a known organization yet, create it (and allow that certificate)
+// so old data keeps working; the admin can tidy it up afterwards.
+async function ensureOrganizationForLegacyName(env, name, typeId) {
+  const ts = nowIso();
+  await run(env,
+    `INSERT OR IGNORE INTO organizations (name, short_name, active, created_at, updated_at)
+     VALUES (?, NULL, 1, ?, ?)`, name, ts, ts);
+  const org = await one(env,
+    'SELECT * FROM organizations WHERE name = ? COLLATE NOCASE OR short_name = ? COLLATE NOCASE LIMIT 1',
+    name, name);
+  if (org && typeId) {
+    await run(env,
+      `INSERT OR IGNORE INTO organization_certificates
+         (organization_id, certificate_type_id) VALUES (?, ?)`, org.id, typeId);
+  }
+  return org;
+}
+
+// Resolve + validate an organization/certificate combination for a
+// qualification. Accepts organization_id (dropdowns) or organization (name).
+// Returns the display name to store on the qualification.
+async function resolveQualificationOrganization(env, organizationId, organizationName, type) {
+  let org = null;
+  const id = intOrNull(organizationId);
+  if (id) {
+    org = await one(env, 'SELECT * FROM organizations WHERE id = ?', id);
+    if (!org) fail(400, 'Unknown organization');
+  } else if (str(organizationName)) {
+    const name = str(organizationName);
+    org = await one(env,
+      'SELECT * FROM organizations WHERE name = ? COLLATE NOCASE OR short_name = ? COLLATE NOCASE LIMIT 1',
+      name, name);
+    if (!org) {
+      // Legacy free-text name: keep it working by registering it.
+      org = await ensureOrganizationForLegacyName(env, name, type.id);
+    }
+  } else {
+    fail(400, 'organization is required');
+  }
+  if (!org.active) fail(400, `${org.short_name || org.name} is not active`);
+  const allowed = await one(env,
+    `SELECT 1 AS ok FROM organization_certificates
+      WHERE organization_id = ? AND certificate_type_id = ?`, org.id, type.id);
+  if (!allowed) {
+    fail(400,
+      `${org.short_name || org.name} cannot give ${type.name}. ` +
+      'An admin can change this under Admin → Organizations.');
+  }
+  return org.short_name || org.name;
+}
+
+async function handleListOrganizations(env, url) {
+  const allOrgs = url.searchParams.get('all') === '1';
+  return [200, { items: await listOrganizations(env, !allOrgs) }];
+}
+
+async function handleAdminCreateOrganization(env, body) {
+  requireFields(body, ['name']);
+  const name = str(body.name);
+  const dupe = await one(env,
+    'SELECT id FROM organizations WHERE name = ? COLLATE NOCASE', name);
+  if (dupe) fail(409, 'An organization with this name already exists');
+  const ts = nowIso();
+  const res = await run(env,
+    `INSERT INTO organizations (name, short_name, active, created_at, updated_at)
+     VALUES (?, ?, 1, ?, ?)`,
+    name, str(body.short_name) || null, ts, ts);
+  const org = await one(env, 'SELECT * FROM organizations WHERE id = ?', lastIdOf(res));
+  if (Array.isArray(body.certificate_type_ids)) {
+    await setOrganizationCertificates(env, org.id, body.certificate_type_ids);
+  }
+  return [201, { item: await organizationShape(env, org) }];
+}
+
+async function setOrganizationCertificates(env, orgId, typeIds) {
+  const ids = [...new Set((typeIds || []).map(intOrNull).filter(Boolean))];
+  for (const typeId of ids) await getType(env, typeId);
+  await run(env,
+    'DELETE FROM organization_certificates WHERE organization_id = ?', orgId);
+  for (const typeId of ids) {
+    await run(env,
+      `INSERT OR IGNORE INTO organization_certificates
+         (organization_id, certificate_type_id) VALUES (?, ?)`, orgId, typeId);
+  }
+}
+
+async function handleAdminPatchOrganization(env, id, body) {
+  const org = await one(env, 'SELECT * FROM organizations WHERE id = ?', id);
+  if (!org) fail(404, 'Organization not found');
+  const sets = [];
+  const params = [];
+  if (body.name !== undefined) {
+    if (!str(body.name)) fail(400, 'name is required');
+    const dupe = await one(env,
+      'SELECT id FROM organizations WHERE name = ? COLLATE NOCASE AND id != ?',
+      str(body.name), id);
+    if (dupe) fail(409, 'An organization with this name already exists');
+    sets.push('name = ?');
+    params.push(str(body.name));
+  }
+  if (body.short_name !== undefined) {
+    sets.push('short_name = ?');
+    params.push(str(body.short_name) || null);
+  }
+  if (body.active !== undefined) {
+    sets.push('active = ?');
+    params.push(boolVal(body.active) ? 1 : 0);
+  }
+  if (sets.length) {
+    sets.push('updated_at = ?');
+    params.push(nowIso(), id);
+    await run(env, `UPDATE organizations SET ${sets.join(', ')} WHERE id = ?`, ...params);
+  }
+  if (body.certificate_type_ids !== undefined) {
+    if (!Array.isArray(body.certificate_type_ids)) {
+      fail(400, 'certificate_type_ids must be a list');
+    }
+    await setOrganizationCertificates(env, id, body.certificate_type_ids);
+  }
+  const updated = await one(env, 'SELECT * FROM organizations WHERE id = ?', id);
+  return [200, { item: await organizationShape(env, updated) }];
+}
+
+// ------------------------------------------------- admins, profile, public
+
+async function handlePromoteInstructor(env, actor, id) {
+  const target = await getInstructorOr404(env, id);
+  if (target.role === 'admin') return [200, { item: publicUser(target) }];
+  if (target.status !== 'active') {
+    fail(400, 'Only an active instructor can be made an admin');
+  }
+  await run(env,
+    "UPDATE users SET role = 'admin', certificate_mode = 'free', updated_at = ? WHERE id = ?",
+    nowIso(), id);
+  const updated = await getUserById(env, id);
+  return [200, { item: publicUser(updated) }];
+}
+
+async function handleDemoteInstructor(env, actor, id) {
+  const target = await getInstructorOr404(env, id);
+  if (target.role !== 'admin') return [200, { item: publicUser(target) }];
+  if (actor.id === id) fail(400, 'You cannot remove your own admin access');
+  if ((await activeAdminCount(env)) <= 1) {
+    fail(400, 'This is the last admin — admin access cannot be removed');
+  }
+  await run(env,
+    "UPDATE users SET role = 'instructor', updated_at = ? WHERE id = ?",
+    nowIso(), id);
+  const updated = await getUserById(env, id);
+  return [200, { item: publicUser(updated) }];
+}
+
+async function handleUpdateProfile(env, user, body) {
+  const sets = [];
+  const params = [];
+  if (body.name !== undefined) {
+    if (!str(body.name)) fail(400, 'name is required');
+    sets.push('name = ?');
+    params.push(str(body.name));
+  }
+  if (body.phone !== undefined) {
+    sets.push('phone = ?');
+    params.push(str(body.phone));
+  }
+  const extras = {};
+  if (body.gender !== undefined) {
+    if (!isInstructor(user)) fail(400, 'gender is only for instructors');
+    extras.gender = validGender(body.gender, true);
+  }
+  if (sets.length === 0 && Object.keys(extras).length === 0) {
+    fail(400, 'Nothing to update');
+  }
+  if (sets.length) {
+    sets.push('updated_at = ?');
+    params.push(nowIso(), user.id);
+    await run(env, `UPDATE users SET ${sets.join(', ')} WHERE id = ?`, ...params);
+  }
+  if (Object.keys(extras).length) await setUserExtras(env, user.id, extras);
+  const updated = await getUserById(env, user.id);
+  return [200, { item: publicUser(updated), user: publicUser(updated) }];
+}
+
+// Public instructors page data. Only what the admin published: approved
+// (active) instructors who are shown on the page, with their approved
+// qualifications. Phone numbers only if the admin enabled them.
+async function handlePublicInstructors(env) {
+  const published = (await getSetting(env, 'public_instructors_published', '0')) === '1';
+  if (!published) return [200, { published: false, items: [] }];
+  const showPhone = (await getSetting(env, 'public_instructors_show_phone', '0')) === '1';
+  const rows = await all(env,
+    `${USER_SELECT}
+      WHERE u.role IN ('instructor', 'admin') AND u.status = 'active'
+        AND COALESCE(x.show_on_public_page, 1) = 1
+      ORDER BY u.name`);
+  const quals = await qualificationsSummary(env, rows.map((r) => r.id), true);
+  return [200, {
+    published: true,
+    items: rows.map((r) => {
+      const item = {
+        name: r.name,
+        role: r.role,
+        gender: r.gender || null,
+        qualifications: quals.get(r.id) || [],
+      };
+      if (showPhone && r.phone) item.phone = r.phone;
+      return item;
+    }),
+  }];
+}
+
 // ------------------------------------------------------------- qualifications
 
 async function handleSubmitQualification(env, user, request) {
@@ -796,8 +1081,8 @@ async function handleSubmitQualification(env, user, request) {
   const typeId = intOrNull(form.get('certificate_type_id'));
   if (!typeId) fail(400, 'certificate_type_id is required');
   const type = await getType(env, typeId);
-  const organization = str(form.get('organization'));
-  if (!organization) fail(400, 'organization is required');
+  const organization = await resolveQualificationOrganization(
+    env, form.get('organization_id'), form.get('organization'), type);
   const expiryDate = validDateField(str(form.get('expiry_date')), 'expiry_date');
   const proof = form.get('proof');
   if (!proof || typeof proof === 'string' || !proof.name) {
@@ -835,17 +1120,19 @@ async function handleSubmitQualification(env, user, request) {
 }
 
 async function handleAdminCreateQualification(env, body) {
-  requireFields(body, ['instructor_id', 'certificate_type_id', 'organization']);
+  requireFields(body, ['instructor_id', 'certificate_type_id']);
   const instructor = await getUserById(env, intOrNull(body.instructor_id));
   if (!instructor || !isInstructor(instructor)) fail(400, 'Unknown instructor');
   const type = await getType(env, intOrNull(body.certificate_type_id));
+  const organization = await resolveQualificationOrganization(
+    env, body.organization_id, body.organization, type);
   const expiryDate = validDateField(body.expiry_date, 'expiry_date');
   const ts = nowIso();
   const res = await run(env,
     `INSERT INTO qualifications (instructor_id, certificate_type_id, organization,
                                  status, expiry_date, created_at, updated_at)
      VALUES (?, ?, ?, 'approved', ?, ?, ?)`,
-    instructor.id, type.id, str(body.organization), expiryDate, ts, ts);
+    instructor.id, type.id, organization, expiryDate, ts, ts);
   const row = await one(env, `${QUAL_SELECT} WHERE q.id = ?`, lastIdOf(res));
   return [201, { item: qualShape(row) }];
 }
@@ -1179,9 +1466,9 @@ async function handleAdminListInstructors(env, url) {
   const status = str(url.searchParams.get('status'));
   const rows = status
     ? await all(env,
-      "SELECT * FROM users WHERE role IN ('instructor', 'admin') AND status = ? ORDER BY name", status)
+      `${USER_SELECT} WHERE u.role IN ('instructor', 'admin') AND u.status = ? ORDER BY u.name`, status)
     : await all(env,
-      "SELECT * FROM users WHERE role IN ('instructor', 'admin') ORDER BY name");
+      `${USER_SELECT} WHERE u.role IN ('instructor', 'admin') ORDER BY u.name`);
   const quals = await qualificationsSummary(env, rows.map((r) => r.id), false);
   return [200, {
     items: rows.map((r) => ({
@@ -1193,6 +1480,7 @@ async function handleAdminListInstructors(env, url) {
 
 async function handleAdminCreateInstructor(env, body) {
   requireFields(body, ['name', 'email']);
+  const gender = validGender(body.gender, true);
   const email = validEmail(str(body.email));
   if (await getUserByEmail(env, email)) {
     fail(409, 'An account with this email already exists');
@@ -1208,7 +1496,7 @@ async function handleAdminCreateInstructor(env, body) {
   const password = generated ? tempPassword() : validPassword(body.password);
   const user = await insertUser(env, {
     name: str(body.name), email, phone: str(body.phone), password,
-    role: 'instructor', status: 'active', certificateMode: mode,
+    role: 'instructor', status: 'active', certificateMode: mode, gender,
   });
   const out = { item: publicUser(user) };
   if (generated) out.temp_password = password;
@@ -1221,10 +1509,22 @@ async function getInstructorOr404(env, id) {
   return u;
 }
 
-async function handleInstructorStatus(env, id, action) {
+async function activeAdminCount(env) {
+  const row = await one(env,
+    "SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND status = 'active'");
+  return row ? row.n : 0;
+}
+
+async function handleInstructorStatus(env, actor, id, action) {
   const instructor = await getInstructorOr404(env, id);
+  if ((action === 'suspend' || action === 'reject') && actor.id === id) {
+    fail(400, 'You cannot suspend yourself');
+  }
   if (instructor.role === 'admin' && (action === 'suspend' || action === 'reject')) {
-    fail(400, 'The admin account cannot be suspended or rejected');
+    if ((await activeAdminCount(env)) <= 1) {
+      fail(400, 'This is the last admin — they cannot be suspended');
+    }
+    fail(400, 'Admin accounts cannot be suspended — remove admin first');
   }
   if (action === 'approve') {
     if (instructor.status === 'active') {
@@ -1254,10 +1554,16 @@ async function handleInstructorStatus(env, id, action) {
   return [200, { item: publicUser(updated) }];
 }
 
-async function handleAdminPatchInstructor(env, id, body) {
+async function handleAdminPatchInstructor(env, actor, id, body) {
   const target = await getInstructorOr404(env, id);
+  if (body.status === 'suspended' && actor.id === id) {
+    fail(400, 'You cannot suspend yourself');
+  }
   if (target.role === 'admin' && body.status === 'suspended') {
-    fail(400, 'The admin account cannot be suspended');
+    if ((await activeAdminCount(env)) <= 1) {
+      fail(400, 'This is the last admin — they cannot be suspended');
+    }
+    fail(400, 'Admin accounts cannot be suspended — remove admin first');
   }
   const sets = [];
   const params = [];
@@ -1288,10 +1594,20 @@ async function handleAdminPatchInstructor(env, id, body) {
     sets.push('phone = ?');
     params.push(str(body.phone));
   }
-  if (sets.length === 0) fail(400, 'Nothing to update');
-  sets.push('updated_at = ?');
-  params.push(nowIso(), id);
-  await run(env, `UPDATE users SET ${sets.join(', ')} WHERE id = ?`, ...params);
+  const extras = {};
+  if (body.gender !== undefined) extras.gender = validGender(body.gender, true);
+  if (body.show_on_public_page !== undefined) {
+    extras.showOnPublicPage = boolVal(body.show_on_public_page);
+  }
+  if (sets.length === 0 && Object.keys(extras).length === 0) {
+    fail(400, 'Nothing to update');
+  }
+  if (sets.length) {
+    sets.push('updated_at = ?');
+    params.push(nowIso(), id);
+    await run(env, `UPDATE users SET ${sets.join(', ')} WHERE id = ?`, ...params);
+  }
+  if (Object.keys(extras).length) await setUserExtras(env, id, extras);
   if (body.status === 'suspended') {
     await run(env, 'DELETE FROM sessions WHERE user_id = ?', id);
   }
@@ -1313,13 +1629,14 @@ async function handleDirectory(env, user) {
     }
   }
   const rows = await all(env,
-    `SELECT * FROM users
-      WHERE role IN ('instructor', 'admin') AND status = 'active' AND id != ?
-      ORDER BY name`, user.id);
+    `${USER_SELECT}
+      WHERE u.role IN ('instructor', 'admin') AND u.status = 'active' AND u.id != ?
+      ORDER BY u.name`, user.id);
   const quals = await qualificationsSummary(env, rows.map((r) => r.id), true);
   return [200, {
     items: rows.map((r) => ({
-      id: r.id, name: r.name, phone: r.phone,
+      id: r.id, name: r.name, phone: r.phone, role: r.role,
+      gender: r.gender || null,
       qualifications: quals.get(r.id) || [],
     })),
   }];
@@ -2299,6 +2616,9 @@ export async function handleRequest(request, env) {
       }
       return respond(await handleListTypes(env, user, url));
     }
+    if (method === 'GET' && path === '/api/public/instructors') {
+      return respond(await handlePublicInstructors(env));
+    }
     if (method === 'GET' && path === '/api/public/classes') {
       return respond(await handlePublicClasses(env));
     }
@@ -2513,33 +2833,76 @@ export async function handleRequest(request, env) {
     if (method === 'PATCH' && seg[0] === 'api' && seg[1] === 'admin'
         && seg[2] === 'instructors' && idAt(3) && seg.length === 4) {
       requireRole(user, 'admin');
-      return respond(await handleAdminPatchInstructor(env, idAt(3), body));
+      return respond(await handleAdminPatchInstructor(env, user, idAt(3), body));
     }
     if (method === 'POST' && seg[0] === 'api' && seg[1] === 'admin'
         && seg[2] === 'instructors' && idAt(3)
         && ['approve', 'reject', 'suspend', 'reactivate'].includes(seg[4])
         && seg.length === 5) {
       requireRole(user, 'admin');
-      return respond(await handleInstructorStatus(env, idAt(3), seg[4]));
+      return respond(await handleInstructorStatus(env, user, idAt(3), seg[4]));
     }
     if (method === 'GET' && path === '/api/directory') {
       return respond(await handleDirectory(env, user));
     }
+    if (method === 'POST' && seg[0] === 'api' && seg[1] === 'admin'
+        && seg[2] === 'instructors' && idAt(3)
+        && ['promote', 'demote'].includes(seg[4]) && seg.length === 5) {
+      requireRole(user, 'admin');
+      return respond(seg[4] === 'promote'
+        ? await handlePromoteInstructor(env, user, idAt(3))
+        : await handleDemoteInstructor(env, user, idAt(3)));
+    }
+    if (method === 'PATCH' && path === '/api/auth/profile') {
+      return respond(await handleUpdateProfile(env, user, body));
+    }
+    if (method === 'GET' && path === '/api/organizations') {
+      requireRole(user, 'admin', 'instructor');
+      return respond(await handleListOrganizations(env, url));
+    }
+    if (method === 'POST' && path === '/api/admin/organizations') {
+      requireRole(user, 'admin');
+      return respond(await handleAdminCreateOrganization(env, body));
+    }
+    if (method === 'PATCH' && seg[0] === 'api' && seg[1] === 'admin'
+        && seg[2] === 'organizations' && idAt(3) && seg.length === 4) {
+      requireRole(user, 'admin');
+      return respond(await handleAdminPatchOrganization(env, idAt(3), body));
+    }
     if (method === 'GET' && path === '/api/admin/settings') {
       requireRole(user, 'admin');
-      const v = await getSetting(env, 'instructors_can_see_directory', '0');
-      return respond([200, { instructors_can_see_directory: v === '1' }]);
+      return respond([200, {
+        instructors_can_see_directory:
+          (await getSetting(env, 'instructors_can_see_directory', '0')) === '1',
+        public_instructors_published:
+          (await getSetting(env, 'public_instructors_published', '0')) === '1',
+        public_instructors_show_phone:
+          (await getSetting(env, 'public_instructors_show_phone', '0')) === '1',
+      }]);
     }
     if (method === 'PATCH' && path === '/api/admin/settings') {
       requireRole(user, 'admin');
-      if (body.instructors_can_see_directory === undefined) {
-        fail(400, 'instructors_can_see_directory is required');
+      const keys = [
+        'instructors_can_see_directory',
+        'public_instructors_published',
+        'public_instructors_show_phone',
+      ];
+      const provided = keys.filter((k) => body[k] !== undefined);
+      if (provided.length === 0) fail(400, 'Nothing to update');
+      for (const key of provided) {
+        await run(env,
+          `INSERT INTO settings (key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+          key, boolVal(body[key]) ? '1' : '0');
       }
-      const v = boolVal(body.instructors_can_see_directory) ? '1' : '0';
-      await run(env,
-        `INSERT INTO settings (key, value) VALUES ('instructors_can_see_directory', ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value`, v);
-      return respond([200, { instructors_can_see_directory: v === '1' }]);
+      return respond([200, {
+        instructors_can_see_directory:
+          (await getSetting(env, 'instructors_can_see_directory', '0')) === '1',
+        public_instructors_published:
+          (await getSetting(env, 'public_instructors_published', '0')) === '1',
+        public_instructors_show_phone:
+          (await getSetting(env, 'public_instructors_show_phone', '0')) === '1',
+      }]);
     }
     if (method === 'GET' && path === '/api/admin/dashboard') {
       requireRole(user, 'admin');

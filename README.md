@@ -23,6 +23,22 @@ The portal lives in its own folder and talks to its own backend.
   and join. Joins go to that instructor; admin sees all joins.
 - **Jobs:** admin posts jobs needing an instructor; qualified instructors
   apply; admin assigns.
+- **Admins:** an admin can make another instructor an admin too (they stay an
+  instructor). Nobody can suspend themselves, admins cannot be suspended
+  (remove admin first), and the last admin cannot be demoted.
+- **Gender:** every instructor selects male or female at signup; editable in
+  Account and by admin.
+- **Organizations:** Admin → Organizations. Each organization (seeded: AHA,
+  Red Cross) is set with the certificates it can give (AHA → BLS + CPR/AED,
+  Red Cross → First Aid + CPR/AED). Assigning what an instructor can teach —
+  and instructors submitting proof — uses Organization → Certificate
+  dropdowns, and the server rejects combinations the organization cannot
+  give. One instructor can hold e.g. BLS under AHA and First Aid under
+  Red Cross.
+- **Public instructors page:** Admin → Instructors & tokens → publish toggle.
+  When on, `instructors.html` lists active instructors (name, gender, what
+  they can teach); phone numbers hidden unless admin enables them, and each
+  instructor can be hidden individually.
 - **Instructor directory:** admin controls whether instructors can see other
   instructors (name, what they teach, AHA/Red Cross, phone) — globally and
   per instructor.
@@ -189,7 +205,7 @@ Email uses Resend (resend.com, free tier available):
 ## For developers
 
 - `API-CONTRACT.md` — the exact API both sides were built to.
-- `tests/portal.test.js` — 23 automated tests (real schema on SQLite, fake
+- `tests/portal.test.js` — 27 automated tests (real schema on SQLite, fake
   D1): run `node --test "tests/*.test.js"` from the project root.
 - Local dev: `cd worker && cp .dev.vars.example .dev.vars && wrangler dev`,
   point `docs/config.js` at `http://localhost:8787`, serve `docs/`

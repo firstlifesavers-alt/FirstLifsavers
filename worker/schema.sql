@@ -328,3 +328,56 @@ CREATE TABLE IF NOT EXISTS chat_notifications (
 );
 CREATE INDEX IF NOT EXISTS idx_chat_notifications_user
   ON chat_notifications (user_id, read_at, created_at);
+
+-- Instructor extras kept in a side table so schema re-applies stay idempotent
+-- (SQLite has no ADD COLUMN IF NOT EXISTS). gender: 'male' | 'female'.
+CREATE TABLE IF NOT EXISTS user_extras (
+  user_id INTEGER PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+  gender TEXT CHECK (gender IN ('male', 'female')),
+  show_on_public_page INTEGER NOT NULL DEFAULT 1
+    CHECK (show_on_public_page IN (0, 1)),
+  updated_at TEXT NOT NULL
+);
+
+-- Organizations an instructor can be qualified under (AHA, Red Cross, ...),
+-- and which certificate types each organization can give.
+CREATE TABLE IF NOT EXISTS organizations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL COLLATE NOCASE,
+  short_name TEXT,
+  active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_organizations_name
+  ON organizations (name COLLATE NOCASE);
+
+CREATE TABLE IF NOT EXISTS organization_certificates (
+  organization_id INTEGER NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
+  certificate_type_id INTEGER NOT NULL REFERENCES certificate_types (id) ON DELETE CASCADE,
+  PRIMARY KEY (organization_id, certificate_type_id)
+);
+
+-- Seed organizations Abe named, with the certificates they can give.
+-- AHA -> BLS + CPR/AED; Red Cross -> First Aid + CPR/AED. Admin can change.
+INSERT OR IGNORE INTO organizations (name, short_name, active, created_at, updated_at)
+VALUES
+  ('American Heart Association', 'AHA', 1,
+   '1970-01-01T00:00:00.000Z', '1970-01-01T00:00:00.000Z'),
+  ('Red Cross', 'Red Cross', 1,
+   '1970-01-01T00:00:00.000Z', '1970-01-01T00:00:00.000Z');
+
+INSERT OR IGNORE INTO organization_certificates (organization_id, certificate_type_id)
+SELECT o.id, t.id FROM organizations o, certificate_types t
+WHERE o.short_name = 'AHA' AND t.code IN ('BLS', 'CPR-AED');
+
+INSERT OR IGNORE INTO organization_certificates (organization_id, certificate_type_id)
+SELECT o.id, t.id FROM organizations o, certificate_types t
+WHERE o.name = 'Red Cross' AND t.code IN ('FIRST-AID', 'CPR-AED');
+
+-- Public instructors page settings (admin-controlled, off by default,
+-- phone numbers hidden unless admin explicitly enables them).
+INSERT OR IGNORE INTO settings (key, value)
+VALUES ('public_instructors_published', '0');
+INSERT OR IGNORE INTO settings (key, value)
+VALUES ('public_instructors_show_phone', '0');

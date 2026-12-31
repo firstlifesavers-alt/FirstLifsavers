@@ -29,10 +29,10 @@ Type: `{id,name,code,validity_months,description,active}`
 Qual: `{id,instructor_id,instructor_name,certificate_type_id,type_name,organization,proof_filename,has_proof,status,expiry_date,admin_note,created_at}`
 status: pending|approved|rejected. organization free text e.g. "AHA", "Red Cross".
 - GET /api/my/qualifications (instructor own)
-- POST /api/my/qualifications (instructor) multipart form: certificate_type_id, organization, expiry_date?, proof file (pdf/jpg/png/webp, <=8MB) -> pending.
+- POST /api/my/qualifications (instructor) multipart form: organization_id, certificate_type_id, expiry_date?, proof file (pdf/jpg/png/webp, <=8MB) -> pending. The organization must be allowed to give that certificate (400 otherwise). Legacy `organization` name still accepted.
   Also accept JSON without file (proof optional at API level? No: self-submitted requires proof file -> 400 if missing.)
 - GET /api/admin/qualifications?status=pending (admin)
-- POST /api/admin/qualifications {instructor_id,certificate_type_id,organization,expiry_date?} (admin direct assign -> approved, no proof needed)
+- POST /api/admin/qualifications {instructor_id,organization_id,certificate_type_id,expiry_date?} (admin direct assign -> approved, no proof needed; org/certificate combo validated)
 - POST /api/admin/qualifications/:id/approve | /reject {admin_note?}
 - GET /api/admin/qualifications/:id/proof (admin) -> file bytes with content-type + disposition.
 
@@ -116,3 +116,12 @@ Handles are stable, stored in chat_members, derived from name (unique; `all` res
 - GET /api/chat/notifications?limit= -> {items:[{id,type:mention|all|announcement,message_id,actor_name,snippet,is_announcement,read,created_at}],unread_count}
 - POST /api/chat/notifications/read {ids:[...]} or {all:true} -> {ok,unread_count}
 - GET /api/chat/unread-count -> {unread_count}
+
+
+## Admins, gender, organizations, public page
+- POST /api/auth/signup-instructor requires gender (male|female); admin-created instructors too. PATCH /api/auth/profile {name?,phone?,gender?}; admin PATCH instructor also accepts gender + show_on_public_page.
+- POST /api/admin/instructors/:id/promote | /demote (admin). Self-demote and last-admin demote -> 400. Suspend/reject: self -> 400, any admin -> 400 (demote first), last admin protected.
+- GET /api/organizations (instructor/admin; ?all=1 includes inactive) -> items with certificate_types + certificate_type_ids for dropdowns.
+- POST /api/admin/organizations {name,short_name?,certificate_type_ids?}; PATCH /api/admin/organizations/:id {name?,short_name?,active?,certificate_type_ids?}.
+- GET /api/public/instructors (no auth) -> {published, items:[{name,role,gender,qualifications,phone?}]}; unpublished -> empty; active + shown instructors only; phone only when admin enabled it; email never.
+- Admin settings also: public_instructors_published, public_instructors_show_phone.

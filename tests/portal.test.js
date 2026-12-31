@@ -95,7 +95,7 @@ async function setupAdmin(env) {
 
 async function makeInstructor(env, adminToken, email, { approve = true } = {}) {
   const signup = await req(env, 'POST', '/api/auth/signup-instructor', {
-    body: { name: `Inst ${email}`, email, phone: '555-0111', password: 'instpass1' },
+    body: { name: `Inst ${email}`, email, phone: '555-0111', password: 'instpass1', gender: 'male' },
   });
   assert.equal(signup.status, 201, JSON.stringify(signup.json));
   const list = await req(env, 'GET', '/api/admin/instructors?status=pending',
@@ -215,12 +215,12 @@ test('instructor signup pending -> login blocked -> approve -> login works; dupl
   assert.match(inst.login.json.error, /awaiting approval/i);
 
   const dupe = await req(env, 'POST', '/api/auth/signup-instructor', {
-    body: { name: 'Dupe', email: 'pending@example.com', password: 'password1' },
+    body: { name: 'Dupe', email: 'pending@example.com', password: 'password1', gender: 'female' },
   });
   assert.equal(dupe.status, 409);
 
   const shortPw = await req(env, 'POST', '/api/auth/signup-instructor', {
-    body: { name: 'Short', email: 'short@example.com', password: 'abc' },
+    body: { name: 'Short', email: 'short@example.com', password: 'abc', gender: 'male' },
   });
   assert.equal(shortPw.status, 400);
 
@@ -972,7 +972,7 @@ test('admin creates instructor with temp password; validation errors are {error}
   const admin = await setupAdmin(env);
   const created = await req(env, 'POST', '/api/admin/instructors', {
     token: admin.token,
-    body: { name: 'Temp Inst', email: 'temp@example.com', phone: '555-7' },
+    body: { name: 'Temp Inst', email: 'temp@example.com', phone: '555-7', gender: 'female' },
   });
   assert.equal(created.status, 201);
   assert.ok(created.json.temp_password);
@@ -989,7 +989,7 @@ test('admin creates instructor with temp password; validation errors are {error}
   assert.ok(invalid.json.error);
 
   const badEmail = await req(env, 'POST', '/api/auth/signup-instructor', {
-    body: { name: 'Bad', email: 'not-an-email', password: 'password1' },
+    body: { name: 'Bad', email: 'not-an-email', password: 'password1', gender: 'male' },
   });
   assert.equal(badEmail.status, 400);
 });
@@ -1271,4 +1271,263 @@ test('chat text rendering: links colored, mentions colored, mine highlighted, XS
 
   const quoted = renderChatBody('"><img src=x onerror=alert(1)>', [], null);
   assert.doesNotMatch(quoted, /<img/);
+});
+
+// ------------------------------------------- admins, gender, organizations
+
+test('admin cannot suspend self; promote/demote with last-admin guards', async () => {
+  const env = makeEnv();
+  const admin = await setupAdmin(env);
+  const inst = await makeInstructor(env, admin.token, 'second@example.com');
+
+  const selfSuspend = await req(env, 'POST',
+    `/api/admin/instructors/${admin.user.id}/suspend`,
+    { token: admin.token, body: {} });
+  assert.equal(selfSuspend.status, 400);
+  assert.match(selfSuspend.json.error, /suspend yourself/i);
+
+  const selfPatch = await req(env, 'PATCH',
+    `/api/admin/instructors/${admin.user.id}`,
+    { token: admin.token, body: { status: 'suspended' } });
+  assert.equal(selfPatch.status, 400);
+
+  const selfDemote = await req(env, 'POST',
+    `/api/admin/instructors/${admin.user.id}/demote`,
+    { token: admin.token, body: {} });
+  assert.equal(selfDemote.status, 400);
+
+  // Instructor cannot promote anyone.
+  const forbidden = await req(env, 'POST',
+    `/api/admin/instructors/${inst.id}/promote`,
+    { token: inst.token, body: {} });
+  assert.equal(forbidden.status, 403);
+
+  const promoted = await req(env, 'POST',
+    `/api/admin/instructors/${inst.id}/promote`,
+    { token: admin.token, body: {} });
+  assert.equal(promoted.status, 200, JSON.stringify(promoted.json));
+  assert.equal(promoted.json.item.role, 'admin');
+  assert.equal(promoted.json.item.certificate_mode, 'free');
+
+  // The new admin has admin powers and still cannot suspend themselves.
+  const listAsNewAdmin = await req(env, 'GET', '/api/admin/instructors',
+    { token: inst.token });
+  assert.equal(listAsNewAdmin.status, 200);
+  const newAdminSelfSuspend = await req(env, 'POST',
+    `/api/admin/instructors/${inst.id}/suspend`,
+    { token: inst.token, body: {} });
+  assert.equal(newAdminSelfSuspend.status, 400);
+  // Admins cannot be suspended at all (demote first).
+  const suspendAdmin = await req(env, 'POST',
+    `/api/admin/instructors/${admin.user.id}/suspend`,
+    { token: inst.token, body: {} });
+  assert.equal(suspendAdmin.status, 400);
+
+  const demoted = await req(env, 'POST',
+    `/api/admin/instructors/${inst.id}/demote`,
+    { token: admin.token, body: {} });
+  assert.equal(demoted.status, 200);
+  assert.equal(demoted.json.item.role, 'instructor');
+  const listAfterDemote = await req(env, 'GET', '/api/admin/instructors',
+    { token: inst.token });
+  assert.equal(listAfterDemote.status, 403);
+});
+
+test('gender required on signup, saved, editable in profile and by admin', async () => {
+  const env = makeEnv();
+  const admin = await setupAdmin(env);
+
+  const noGender = await req(env, 'POST', '/api/auth/signup-instructor', {
+    body: { name: 'No Gender', email: 'nog@example.com', password: 'password1' },
+  });
+  assert.equal(noGender.status, 400);
+  assert.match(noGender.json.error, /gender/i);
+
+  const badGender = await req(env, 'POST', '/api/auth/signup-instructor', {
+    body: { name: 'Bad', email: 'badg@example.com', password: 'password1', gender: 'x' },
+  });
+  assert.equal(badGender.status, 400);
+
+  const inst = await makeInstructor(env, admin.token, 'gender@example.com');
+  const list = await req(env, 'GET', '/api/admin/instructors',
+    { token: admin.token });
+  const found = list.json.items.find((i) => i.id === inst.id);
+  assert.equal(found.gender, 'male');
+
+  const profile = await req(env, 'PATCH', '/api/auth/profile', {
+    token: inst.token, body: { gender: 'female', phone: '555-2222' },
+  });
+  assert.equal(profile.status, 200, JSON.stringify(profile.json));
+  assert.equal(profile.json.user.gender, 'female');
+
+  const adminEdit = await req(env, 'PATCH',
+    `/api/admin/instructors/${inst.id}`,
+    { token: admin.token, body: { gender: 'male' } });
+  assert.equal(adminEdit.status, 200);
+  assert.equal(adminEdit.json.item.gender, 'male');
+
+  // Admin (existing account, no gender yet) can set it in profile.
+  const adminProfile = await req(env, 'PATCH', '/api/auth/profile', {
+    token: admin.token, body: { gender: 'male' },
+  });
+  assert.equal(adminProfile.status, 200);
+  assert.equal(adminProfile.json.user.gender, 'male');
+});
+
+test('organizations: seeded mapping, CRUD, qualification combo validation', async () => {
+  const env = makeEnv();
+  const admin = await setupAdmin(env);
+  const inst = await makeInstructor(env, admin.token, 'orgs@example.com');
+  const bls = await typeId(env, 'BLS');
+  const firstAid = await typeId(env, 'FIRST-AID');
+  const cpr = await typeId(env, 'CPR-AED');
+
+  const orgs = await req(env, 'GET', '/api/organizations?all=1',
+    { token: admin.token });
+  assert.equal(orgs.status, 200);
+  const aha = orgs.json.items.find((o) => o.short_name === 'AHA');
+  const rc = orgs.json.items.find((o) => o.name === 'Red Cross');
+  assert.ok(aha && rc, 'seeded organizations');
+  assert.ok(aha.certificate_type_ids.includes(bls));
+  assert.ok(aha.certificate_type_ids.includes(cpr));
+  assert.ok(!aha.certificate_type_ids.includes(firstAid));
+  assert.ok(rc.certificate_type_ids.includes(firstAid));
+
+  // Abe's example: BLS under AHA and First Aid under Red Cross.
+  const q1 = await req(env, 'POST', '/api/admin/qualifications', {
+    token: admin.token,
+    body: { instructor_id: inst.id, certificate_type_id: bls, organization_id: aha.id },
+  });
+  assert.equal(q1.status, 201, JSON.stringify(q1.json));
+  assert.equal(q1.json.item.organization, 'AHA');
+  const q2 = await req(env, 'POST', '/api/admin/qualifications', {
+    token: admin.token,
+    body: { instructor_id: inst.id, certificate_type_id: firstAid, organization_id: rc.id },
+  });
+  assert.equal(q2.status, 201, JSON.stringify(q2.json));
+  assert.equal(q2.json.item.organization, 'Red Cross');
+
+  // Invalid combination rejected: First Aid under AHA.
+  const bad = await req(env, 'POST', '/api/admin/qualifications', {
+    token: admin.token,
+    body: { instructor_id: inst.id, certificate_type_id: firstAid, organization_id: aha.id },
+  });
+  assert.equal(bad.status, 400);
+  assert.match(bad.json.error, /cannot give/i);
+
+  // Instructor submitting with proof is validated the same way.
+  const badForm = new FormData();
+  badForm.set('certificate_type_id', String(firstAid));
+  badForm.set('organization_id', String(aha.id));
+  badForm.set('proof', new File(['%PDF-fake'], 'card.pdf', { type: 'application/pdf' }));
+  const badSubmit = await req(env, 'POST', '/api/my/qualifications',
+    { token: inst.token, formData: badForm });
+  assert.equal(badSubmit.status, 400);
+
+  // Legacy free-text organization still works (registered automatically).
+  const legacy = await req(env, 'POST', '/api/admin/qualifications', {
+    token: admin.token,
+    body: { instructor_id: inst.id, certificate_type_id: cpr, organization: 'Some Institute' },
+  });
+  assert.equal(legacy.status, 201, JSON.stringify(legacy.json));
+
+  // Admin adds an organization and sets its certificates.
+  const created = await req(env, 'POST', '/api/admin/organizations', {
+    token: admin.token,
+    body: { name: 'National Safety Council', short_name: 'NSC' },
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.json));
+  const mapped = await req(env, 'PATCH',
+    `/api/admin/organizations/${created.json.item.id}`, {
+      token: admin.token, body: { certificate_type_ids: [firstAid] },
+    });
+  assert.equal(mapped.status, 200);
+  assert.deepEqual(mapped.json.item.certificate_type_ids, [firstAid]);
+
+  const q3 = await req(env, 'POST', '/api/admin/qualifications', {
+    token: admin.token,
+    body: {
+      instructor_id: inst.id, certificate_type_id: firstAid,
+      organization_id: created.json.item.id,
+    },
+  });
+  assert.equal(q3.status, 201);
+  assert.equal(q3.json.item.organization, 'NSC');
+
+  // Deactivated organization cannot be used; instructors cannot manage orgs.
+  await req(env, 'PATCH', `/api/admin/organizations/${created.json.item.id}`,
+    { token: admin.token, body: { active: false } });
+  const inactive = await req(env, 'POST', '/api/admin/qualifications', {
+    token: admin.token,
+    body: {
+      instructor_id: inst.id, certificate_type_id: firstAid,
+      organization_id: created.json.item.id,
+    },
+  });
+  assert.equal(inactive.status, 400);
+  const forbidden = await req(env, 'POST', '/api/admin/organizations', {
+    token: inst.token, body: { name: 'Nope' },
+  });
+  assert.equal(forbidden.status, 403);
+  const dropdown = await req(env, 'GET', '/api/organizations',
+    { token: inst.token });
+  assert.equal(dropdown.status, 200);
+  assert.ok(!dropdown.json.items.some((o) => o.name === 'National Safety Council'),
+    'inactive org hidden from dropdown data');
+});
+
+test('public instructors page: publish toggle, approved only, phone hidden by default', async () => {
+  const env = makeEnv();
+  const admin = await setupAdmin(env);
+  const inst = await makeInstructor(env, admin.token, 'public@example.com');
+  const pending = await makeInstructor(env, admin.token, 'pending2@example.com',
+    { approve: false });
+  const cpr = await typeId(env, 'CPR-AED');
+  await qualifyInstructor(env, admin.token, inst, cpr);
+
+  let pub = await req(env, 'GET', '/api/public/instructors');
+  assert.equal(pub.status, 200);
+  assert.equal(pub.json.published, false);
+  assert.equal(pub.json.items.length, 0);
+
+  await req(env, 'PATCH', '/api/admin/settings', {
+    token: admin.token, body: { public_instructors_published: true },
+  });
+  pub = await req(env, 'GET', '/api/public/instructors');
+  assert.equal(pub.json.published, true);
+  const names = pub.json.items.map((i) => i.name);
+  assert.ok(names.some((n) => n.includes('public@example.com')));
+  assert.ok(!names.some((n) => n.includes('pending2@example.com')),
+    'pending instructor not public');
+  const shown = pub.json.items.find((i) => i.name.includes('public@example.com'));
+  assert.equal(shown.gender, 'male');
+  assert.ok(shown.qualifications.some((q) => q.type_name.includes('CPR')));
+  assert.equal(shown.phone, undefined, 'phone hidden by default');
+  assert.equal(shown.email, undefined, 'email never public');
+
+  // Per-instructor hide.
+  await req(env, 'PATCH', `/api/admin/instructors/${inst.id}`, {
+    token: admin.token, body: { show_on_public_page: false },
+  });
+  pub = await req(env, 'GET', '/api/public/instructors');
+  assert.ok(!pub.json.items.some((i) => i.name.includes('public@example.com')));
+
+  // Phone only when admin enables it.
+  await req(env, 'PATCH', `/api/admin/instructors/${inst.id}`, {
+    token: admin.token, body: { show_on_public_page: true },
+  });
+  await req(env, 'PATCH', '/api/admin/settings', {
+    token: admin.token, body: { public_instructors_show_phone: true },
+  });
+  pub = await req(env, 'GET', '/api/public/instructors');
+  const withPhone = pub.json.items.find((i) => i.name.includes('public@example.com'));
+  assert.equal(withPhone.phone, '555-0111');
+
+  // Unpublish hides everything again.
+  await req(env, 'PATCH', '/api/admin/settings', {
+    token: admin.token, body: { public_instructors_published: false },
+  });
+  pub = await req(env, 'GET', '/api/public/instructors');
+  assert.equal(pub.json.published, false);
+  assert.equal(pub.json.items.length, 0);
 });

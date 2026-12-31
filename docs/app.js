@@ -207,6 +207,21 @@ const STATUS_BADGES = {
   failed: "red", revoked: "gray", completed: "gray", filled: "gray",
   closed: "gray",
 };
+function genderSelectHtml(name, selected) {
+  return '<select name="' + esc(name) + '" required>' + optionsHtml([
+    { value: "male", label: "Male" },
+    { value: "female", label: "Female" },
+  ], selected || "", "Select…") + "</select>";
+}
+function genderLabel(gender) {
+  return gender === "male" ? "Male" : gender === "female" ? "Female" : "Not set";
+}
+const QUALIFICATIONS_HELP =
+  "A qualification means: this instructor is approved to teach a certificate " +
+  "under an organization — for example BLS under the AHA, or First Aid under " +
+  "the Red Cross. It controls which certificates they can issue. Instructors " +
+  "submit proof and an admin approves it, or an admin assigns it directly.";
+
 function statusBadge(status) {
   if (!status) return "";
   const cls = STATUS_BADGES[status] || "gray";
@@ -392,6 +407,7 @@ function navItemsFor(user) {
       { href: "#/admin/instructors", label: "Instructors & tokens", icon: "users", group: "Admin" },
       { href: "#/admin/qualifications", label: "Qualification approvals", icon: "badge", group: "Admin" },
       { href: "#/admin/certificate-types", label: "Certificate types", icon: "sliders", group: "Admin" },
+      { href: "#/admin/organizations", label: "Organizations", icon: "book", group: "Admin" },
       { href: "#/jobs", label: "Jobs — post & assign", icon: "briefcase", group: "Admin" },
       { href: "#/admin/emails", label: "Email outbox", icon: "mail", group: "Admin" },
       { href: "#/account", label: "Account", icon: "user", group: "Account" },
@@ -647,6 +663,7 @@ const ROUTES = [
   // Admin
   { pattern: /^\/admin\/instructors$/, handler: viewAdminInstructors, roles: ["admin"] },
   { pattern: /^\/admin\/qualifications$/, handler: viewAdminQualifications, roles: ["admin"] },
+  { pattern: /^\/admin\/organizations$/, handler: viewAdminOrganizations, roles: ["admin"] },
   { pattern: /^\/admin\/certificate-types$/, handler: viewAdminCertTypes, roles: ["admin"] },
   { pattern: /^\/admin\/emails$/, handler: viewAdminEmails, roles: ["admin"] },
   // Instructor (+ admin where the API allows)
@@ -799,6 +816,7 @@ function viewSignupInstructor() {
     fieldHtml("Full name", inputHtml("name", "text", "", ' required autocomplete="name"')) +
     fieldHtml("Email", inputHtml("email", "email", "", ' required autocomplete="email"')) +
     fieldHtml("Phone", inputHtml("phone", "tel", "", ' autocomplete="tel"')) +
+    fieldHtml("Gender *", genderSelectHtml("gender", "")) +
     fieldHtml("Password", inputHtml("password", "password", "", ' required autocomplete="new-password"')) +
     '<button type="submit" class="btn block">Submit application</button></form>' +
     '<p class="small" style="margin-top:1rem">Already approved? <a href="#/login">Log in</a></p>'));
@@ -857,6 +875,7 @@ function viewSetup() {
     fieldHtml("Setup code", inputHtml("setup_code", "password", "", ' required autocomplete="off"')) +
     fieldHtml("Full name", inputHtml("name", "text", "", ' required autocomplete="name"')) +
     fieldHtml("Email", inputHtml("email", "email", "", ' required autocomplete="email"')) +
+    fieldHtml("Gender", genderSelectHtml("gender", "")) +
     fieldHtml("Password", inputHtml("password", "password", "", ' required autocomplete="new-password"')) +
     '<button type="submit" class="btn block">Create admin account</button></form>' +
     '<p class="small" style="margin-top:1rem">Already set up? <a href="#/login">Log in</a></p>'));
@@ -871,12 +890,22 @@ function viewSetup() {
 
 function viewAccount() {
   const u = state.user;
+  const isInstructorUser = u.role === "instructor" || u.role === "admin";
   setView(pageHead(state.user.role === "student" ? "Change password" : "Account") +
     '<div class="grid cols-2">' +
-    '<section class="card"><h2>Your details</h2><dl class="kv">' +
-      "<dt>Name</dt><dd>" + esc(u.name) + "</dd>" +
+    '<section class="card"><h2>Your details</h2>' +
+      (isInstructorUser && !u.gender
+        ? '<div class="alert info">Please select your gender (male or female) below.</div>'
+        : "") +
+      '<form id="profile-form" novalidate><div class="alert" role="alert"></div>' +
+      fieldHtml("Name", inputHtml("name", "text", u.name || "", " required")) +
+      fieldHtml("Phone", inputHtml("phone", "tel", u.phone || "")) +
+      (isInstructorUser
+        ? fieldHtml("Gender *", genderSelectHtml("gender", u.gender || ""))
+        : "") +
+      '<button type="submit" class="btn">Save details</button></form>' +
+      '<dl class="kv" style="margin-top:1rem">' +
       "<dt>Email</dt><dd>" + esc(u.email) + "</dd>" +
-      "<dt>Phone</dt><dd>" + esc(u.phone || "—") + "</dd>" +
       "<dt>Role</dt><dd>" + esc(u.role) + "</dd>" +
       (u.role === "instructor"
         ? "<dt>Certificate mode</dt><dd>" + esc(u.certificate_mode || "—") + "</dd>" +
@@ -889,6 +918,13 @@ function viewAccount() {
       fieldHtml("New password", inputHtml("new_password", "password", "", ' required autocomplete="new-password"')) +
       '<button type="submit" class="btn">Change password</button></form></section>' +
     "</div>");
+  bindForm(document.getElementById("profile-form"), async function (form) {
+    const res = await api("/api/auth/profile",
+      { method: "PATCH", body: collect(form) });
+    saveUser(res.user);
+    flash("Details saved.");
+    route();
+  });
   bindForm(document.getElementById("password-form"), async function (form) {
     await api("/api/auth/change-password", { method: "POST", body: collect(form) });
     form.reset();
@@ -1127,23 +1163,39 @@ async function viewAdminInstructors(params, query, seq) {
       return esc(q.type_name) + " (" + esc(q.organization || "—") + ", " + esc(q.status) + ")";
     }).join("<br>") || '<span class="muted">None</span>';
     const actions = [];
+    const isSelf = state.user && ins.id === state.user.id;
     if (ins.status === "pending") {
       actions.push('<button type="button" class="btn small" data-ins-approve="' + esc(ins.id) + '">Approve</button>');
       actions.push('<button type="button" class="btn small danger-ghost" data-ins-reject="' + esc(ins.id) + '">Reject</button>');
     }
-    if (ins.status === "active") {
+    if (ins.status === "active" && !isSelf && ins.role !== "admin") {
       actions.push('<button type="button" class="btn small danger-ghost" data-ins-suspend="' + esc(ins.id) + '">Suspend</button>');
     }
     if (ins.status === "suspended") {
       actions.push('<button type="button" class="btn small" data-ins-reactivate="' + esc(ins.id) + '">Reactivate</button>');
     }
+    if (ins.role === "admin" && !isSelf) {
+      actions.push('<button type="button" class="btn small ghost" data-ins-demote="' + esc(ins.id) +
+        '" data-ins-name="' + esc(ins.name) + '">Remove admin</button>');
+    }
+    if (ins.role === "instructor" && ins.status === "active") {
+      actions.push('<button type="button" class="btn small ghost" data-ins-promote="' + esc(ins.id) +
+        '" data-ins-name="' + esc(ins.name) + '">Make admin</button>');
+    }
+    if (isSelf) {
+      actions.push('<span class="muted small">This is you — you cannot suspend yourself.</span>');
+    }
     actions.push('<button type="button" class="btn small ghost" data-ins-tokens="' + esc(ins.id) +
       '" data-ins-name="' + esc(ins.name) + '">Grant tokens</button>');
     actions.push('<button type="button" class="btn small ghost" data-ins-edit="' + esc(ins.id) +
-      '" data-ins-name="' + esc(ins.name) + '" data-ins-phone="' + esc(ins.phone || "") + '">Edit</button>');
+      '" data-ins-name="' + esc(ins.name) + '" data-ins-phone="' + esc(ins.phone || "") +
+      '" data-ins-gender="' + esc(ins.gender || "") + '">Edit</button>');
     return "<tr>" +
-      "<td><strong>" + esc(ins.name) + "</strong><br><span class=\"muted small\">" +
-        esc(ins.email) + (ins.phone ? "<br>" + esc(ins.phone) : "") + "</span></td>" +
+      "<td><strong>" + esc(ins.name) + "</strong>" +
+        (ins.role === "admin" ? ' <span class="badge navy">Admin</span>' : "") +
+        "<br><span class=\"muted small\">" +
+        esc(ins.email) + (ins.phone ? "<br>" + esc(ins.phone) : "") +
+        "<br>" + esc(genderLabel(ins.gender)) + "</span></td>" +
       "<td>" + statusBadge(ins.status) + "</td>" +
       '<td class="small">' + quals + "</td>" +
       "<td>" +
@@ -1159,6 +1211,8 @@ async function viewAdminInstructors(params, query, seq) {
       "<td>" +
         '<label class="checkbox-row"><input type="checkbox" data-ins-directory="' + esc(ins.id) + '"' +
           (ins.can_see_directory ? " checked" : "") + "> Can see directory</label>" +
+        '<label class="checkbox-row"><input type="checkbox" data-ins-public="' + esc(ins.id) + '"' +
+          (ins.show_on_public_page ? " checked" : "") + "> Show on public page</label>" +
       "</td>" +
       '<td><div class="btn-row">' + actions.join("") + "</div></td></tr>";
   }).join("");
@@ -1169,13 +1223,26 @@ async function viewAdminInstructors(params, query, seq) {
         (settings.instructors_can_see_directory ? " checked" : "") +
         "> Instructors can see the instructor directory (global setting)</label>" +
       '<p class="hint muted small">An instructor sees the directory only when this ' +
-      "global setting AND their personal “Can see directory” flag are both on.</p></section>" +
+      "global setting AND their personal “Can see directory” flag are both on.</p>" +
+      "<h2 style=\"margin-top:1.2rem\">Public instructors page</h2>" +
+      '<label class="checkbox-row"><input type="checkbox" id="public-published"' +
+        (settings.public_instructors_published ? " checked" : "") +
+        "> Publish the public instructors page</label>" +
+      '<label class="checkbox-row"><input type="checkbox" id="public-phone"' +
+        (settings.public_instructors_show_phone ? " checked" : "") +
+        "> Show phone numbers on the public page</label>" +
+      '<p class="hint muted small">When published, anyone can see the list of ' +
+      "active instructors (name, gender, and what they can teach) at " +
+      '<a href="instructors.html" target="_blank" rel="noopener">instructors.html</a>. ' +
+      "Phone numbers stay hidden unless you turn them on. " +
+      "Use “Show on public page” per instructor to hide someone.</p></section>" +
     '<section class="card"><h2>Add instructor</h2>' +
       '<form id="add-instructor-form" novalidate><div class="alert" role="alert"></div>' +
       '<div class="form-grid">' +
         fieldHtml("Full name *", inputHtml("name", "text", "", " required")) +
         fieldHtml("Email *", inputHtml("email", "email", "", " required")) +
         fieldHtml("Phone", inputHtml("phone", "tel")) +
+        fieldHtml("Gender *", genderSelectHtml("gender", "")) +
         fieldHtml("Password", inputHtml("password", "password"),
           "Leave blank to generate a temporary password (shown once).") +
         fieldHtml("Certificate mode",
@@ -1201,6 +1268,17 @@ async function viewAdminInstructors(params, query, seq) {
         body: { instructors_can_see_directory: ev.target.checked },
       });
     }, "Directory setting saved.");
+  });
+
+  [["public-published", "public_instructors_published"],
+   ["public-phone", "public_instructors_show_phone"]].forEach(function (pair) {
+    document.getElementById(pair[0]).addEventListener("change", function (ev) {
+      const body = {};
+      body[pair[1]] = ev.target.checked;
+      actAndRefresh(async function () {
+        await api("/api/admin/settings", { method: "PATCH", body: body });
+      }, "Public page setting saved.");
+    });
   });
 
   bindForm(document.getElementById("add-instructor-form"), async function (form) {
@@ -1230,6 +1308,36 @@ async function viewAdminInstructors(params, query, seq) {
   instructorAction("data-ins-suspend", "/suspend",
     "Suspend this instructor? They will not be able to log in.", "Instructor suspended.");
   instructorAction("data-ins-reactivate", "/reactivate", null, "Instructor reactivated.");
+  view.querySelectorAll("[data-ins-promote]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      if (!confirmAction("Make " + btn.dataset.insName +
+          " an admin? They will get all admin settings, and stay an instructor too.")) return;
+      actAndRefresh(async function () {
+        await api("/api/admin/instructors/" +
+          encodeURIComponent(btn.getAttribute("data-ins-promote")) + "/promote",
+          { method: "POST", body: {} });
+      }, btn.dataset.insName + " is now an admin.");
+    });
+  });
+  view.querySelectorAll("[data-ins-demote]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      if (!confirmAction("Remove admin from " + btn.dataset.insName +
+          "? They stay an instructor.")) return;
+      actAndRefresh(async function () {
+        await api("/api/admin/instructors/" +
+          encodeURIComponent(btn.getAttribute("data-ins-demote")) + "/demote",
+          { method: "POST", body: {} });
+      }, "Admin removed from " + btn.dataset.insName + ".");
+    });
+  });
+  view.querySelectorAll("[data-ins-public]").forEach(function (box) {
+    box.addEventListener("change", function () {
+      actAndRefresh(async function () {
+        await api("/api/admin/instructors/" + encodeURIComponent(box.dataset.insPublic),
+          { method: "PATCH", body: { show_on_public_page: box.checked } });
+      }, "Public page visibility updated.");
+    });
+  });
 
   view.querySelectorAll("[data-ins-mode]").forEach(function (select) {
     select.addEventListener("change", function () {
@@ -1268,11 +1376,55 @@ async function viewAdminInstructors(params, query, seq) {
       if (name === null) return;
       const phone = window.prompt("Phone:", btn.dataset.insPhone);
       if (phone === null) return;
+      const genderRaw = window.prompt("Gender (male or female):", btn.dataset.insGender || "");
+      if (genderRaw === null) return;
+      const gender = genderRaw.trim().toLowerCase();
+      if (gender && gender !== "male" && gender !== "female") {
+        window.alert("Gender must be male or female.");
+        return;
+      }
       actAndRefresh(async function () {
+        const body = { name: name.trim(), phone: phone.trim() };
+        if (gender) body.gender = gender;
         await api("/api/admin/instructors/" + encodeURIComponent(btn.dataset.insEdit),
-          { method: "PATCH", body: { name: name.trim(), phone: phone.trim() } });
+          { method: "PATCH", body: body });
       }, "Instructor updated.");
     });
+  });
+}
+
+/**
+ * Organization dropdown + "can teach" certificate dropdown that only shows
+ * the certificates that organization can give (e.g. AHA -> BLS, CPR/AED).
+ * Returns HTML; call wireOrgCertDropdowns(form, organizations) after render.
+ */
+function orgCertFieldsHtml(organizations) {
+  return fieldHtml("Organization *",
+      '<select name="organization_id" required data-org-select>' + optionsHtml(
+        organizations.map(function (o) {
+          return { value: o.id, label: o.display_name +
+            (o.short_name && o.name !== o.short_name ? " — " + o.name : "") };
+        }), "", "Choose organization…") + "</select>") +
+    fieldHtml("Can teach (certificate) *",
+      '<select name="certificate_type_id" required data-cert-select>' +
+      '<option value="">Choose organization first…</option></select>');
+}
+function wireOrgCertDropdowns(scope, organizations) {
+  const orgSelect = scope.querySelector("[data-org-select]");
+  const certSelect = scope.querySelector("[data-cert-select]");
+  if (!orgSelect || !certSelect) return;
+  orgSelect.addEventListener("change", function () {
+    const org = organizations.find(function (o) {
+      return String(o.id) === orgSelect.value;
+    });
+    const types = org ? (org.certificate_types || []).filter(function (x) {
+      return x.active;
+    }) : [];
+    certSelect.innerHTML = types.length
+      ? optionsHtml(types.map(function (x) {
+          return { value: x.id, label: x.name };
+        }), "", "Choose certificate…")
+      : '<option value="">This organization has no certificates yet</option>';
   });
 }
 
@@ -1284,12 +1436,12 @@ async function viewAdminQualifications(params, query, seq) {
   const results = await Promise.all([
     api("/api/admin/qualifications" + (status ? "?status=" + encodeURIComponent(status) : "")),
     api("/api/admin/instructors?status=active"),
-    api("/api/certificate-types?all=1"),
+    api("/api/organizations"),
   ]);
   if (!stillCurrent(seq)) return;
   const quals = results[0].items || [];
   const instructors = results[1].items || [];
-  const types = results[2].items || [];
+  const organizations = results[2].items || [];
 
   const tabs = ["pending", "approved", "rejected", ""].map(function (s) {
     return {
@@ -1320,20 +1472,21 @@ async function viewAdminQualifications(params, query, seq) {
       '<td><div class="btn-row">' + actions.join("") + "</div></td></tr>";
   }).join("");
 
-  setView(pageHead("Qualifications") + tabsHtml(tabs) +
-    '<section class="card"><h2>Directly assign a qualification</h2>' +
-      '<p class="muted small">Creates an approved qualification immediately, no proof needed.</p>' +
+  setView(pageHead("Qualifications") +
+    '<section class="card"><h2>What is a qualification?</h2>' +
+      '<p class="muted small">' + esc(QUALIFICATIONS_HELP) + "</p></section>" +
+    tabsHtml(tabs) +
+    '<section class="card"><h2>Assign what an instructor can teach</h2>' +
+      '<p class="muted small">Creates an approved qualification immediately, no proof needed. ' +
+      "Pick the organization first — the certificate list only shows what that " +
+      "organization can give.</p>" +
       '<form id="assign-qual-form" novalidate><div class="alert" role="alert"></div>' +
       '<div class="form-grid">' +
         fieldHtml("Instructor *",
           '<select name="instructor_id" required>' + optionsHtml(
             instructors.map(function (i) { return { value: i.id, label: i.name + " (" + i.email + ")" }; }),
             "", "Choose instructor…") + "</select>") +
-        fieldHtml("Certificate type *",
-          '<select name="certificate_type_id" required>' + optionsHtml(
-            types.map(function (t) { return { value: t.id, label: t.name }; }),
-            "", "Choose type…") + "</select>") +
-        fieldHtml("Organization *", inputHtml("organization", "text", "", ' required placeholder="AHA / Red Cross"')) +
+        orgCertFieldsHtml(organizations) +
         fieldHtml("Qualification expiry", inputHtml("expiry_date", "date")) +
       "</div>" +
       '<button type="submit" class="btn">Assign qualification</button></form></section>' +
@@ -1345,6 +1498,7 @@ async function viewAdminQualifications(params, query, seq) {
         : '<p class="muted">No qualifications in this list.</p>') +
     "</section>");
 
+  wireOrgCertDropdowns(document.getElementById("assign-qual-form"), organizations);
   bindForm(document.getElementById("assign-qual-form"), async function (form) {
     const data = collect(form);
     data.instructor_id = idValue(data.instructor_id);
@@ -1381,6 +1535,90 @@ async function viewAdminQualifications(params, query, seq) {
   qualDecision("data-qual-approve", "/approve", null, "Qualification approved.");
   qualDecision("data-qual-reject", "/reject",
     "Reject this qualification?", "Qualification rejected.");
+}
+
+/* --------------------------- Admin: organizations ------------------------ */
+
+async function viewAdminOrganizations(params, query, seq) {
+  setLoading();
+  const results = await Promise.all([
+    api("/api/organizations?all=1"),
+    api("/api/certificate-types?all=1"),
+  ]);
+  if (!stillCurrent(seq)) return;
+  const organizations = results[0].items || [];
+  const types = results[1].items || [];
+
+  const cards = organizations.map(function (org) {
+    const checks = types.map(function (type) {
+      const checked = (org.certificate_type_ids || []).includes(type.id);
+      return '<label class="checkbox-row"><input type="checkbox" ' +
+        'data-org-cert="' + esc(org.id) + '" value="' + esc(type.id) + '"' +
+        (checked ? " checked" : "") + "> " + esc(type.name) +
+        (type.active ? "" : ' <span class="muted small">(inactive)</span>') +
+        "</label>";
+    }).join("");
+    return '<section class="card"><h2>' + esc(org.display_name) +
+      (org.short_name && org.name !== org.short_name
+        ? ' <span class="muted small">' + esc(org.name) + "</span>" : "") +
+      (org.active ? "" : ' <span class="badge amber">Inactive</span>') + "</h2>" +
+      '<p class="muted small">Certificates this organization can give — ' +
+      "instructors can only be qualified for these under " +
+      esc(org.display_name) + ":</p>" + checks +
+      '<div class="btn-row" style="margin-top:.8rem">' +
+      '<button type="button" class="btn small" data-org-save="' + esc(org.id) +
+        '">Save certificates</button>' +
+      '<button type="button" class="btn small ghost" data-org-toggle="' + esc(org.id) +
+        '" data-org-active="' + (org.active ? "1" : "0") + '">' +
+        (org.active ? "Deactivate" : "Reactivate") + "</button>" +
+      "</div></section>";
+  }).join("");
+
+  setView(pageHead("Organizations") +
+    '<section class="card"><h2>Organizations &amp; their certificates</h2>' +
+    '<p class="muted small">An organization is who the instructor is certified ' +
+    "under — for example the AHA or the Red Cross. Select which certificates " +
+    "each organization can give. When you assign what an instructor can teach, " +
+    "the certificate dropdown only shows that organization's certificates " +
+    "(for example BLS under the AHA, First Aid under the Red Cross).</p></section>" +
+    '<section class="card"><h2>Add organization</h2>' +
+      '<form id="add-org-form" novalidate><div class="alert" role="alert"></div>' +
+      '<div class="form-grid">' +
+        fieldHtml("Organization name *",
+          inputHtml("name", "text", "", ' required placeholder="American Heart Association"')) +
+        fieldHtml("Short name", inputHtml("short_name", "text", "", ' placeholder="AHA"')) +
+      "</div>" +
+      '<button type="submit" class="btn">Add organization</button></form></section>' +
+    (cards || '<section class="card"><p class="muted">No organizations yet.</p></section>'));
+
+  bindForm(document.getElementById("add-org-form"), async function (form) {
+    await api("/api/admin/organizations", { method: "POST", body: collect(form) });
+    flash("Organization added. Now select its certificates below.");
+    route();
+  });
+  const view = document.getElementById("view");
+  view.querySelectorAll("[data-org-save]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      const orgId = btn.getAttribute("data-org-save");
+      const ids = Array.from(
+        view.querySelectorAll('[data-org-cert="' + orgId + '"]:checked')
+      ).map(function (box) { return Number(box.value); });
+      actAndRefresh(async function () {
+        await api("/api/admin/organizations/" + encodeURIComponent(orgId),
+          { method: "PATCH", body: { certificate_type_ids: ids } });
+      }, "Certificates saved for this organization.");
+    });
+  });
+  view.querySelectorAll("[data-org-toggle]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      const makeActive = btn.dataset.orgActive !== "1";
+      actAndRefresh(async function () {
+        await api("/api/admin/organizations/" +
+          encodeURIComponent(btn.getAttribute("data-org-toggle")),
+          { method: "PATCH", body: { active: makeActive } });
+      }, makeActive ? "Organization reactivated." : "Organization deactivated.");
+    });
+  });
 }
 
 /* ------------------------- Admin: certificate types ---------------------- */
@@ -1516,11 +1754,11 @@ async function viewMyQualifications(params, query, seq) {
   setLoading();
   const results = await Promise.all([
     api("/api/my/qualifications"),
-    api("/api/certificate-types"),
+    api("/api/organizations"),
   ]);
   if (!stillCurrent(seq)) return;
   const quals = results[0].items || [];
-  const types = results[1].items || [];
+  const organizations = results[1].items || [];
 
   const rows = quals.map(function (q) {
     const days = daysUntil(q.expiry_date);
@@ -1537,18 +1775,16 @@ async function viewMyQualifications(params, query, seq) {
   }).join("");
 
   setView(pageHead("My qualifications") +
+    '<section class="card"><h2>What is a qualification?</h2>' +
+      '<p class="muted small">' + esc(QUALIFICATIONS_HELP) + "</p></section>" +
     '<section class="card"><h2>Submit a qualification</h2>' +
-      '<p class="muted small">Upload proof of your instructor certification ' +
+      '<p class="muted small">Choose the organization, then the certificate you ' +
+      "can teach under it, and upload proof of your instructor certification " +
       "(PDF, JPG, PNG or WebP, up to 8 MB). An admin approves it before you can " +
       "issue that certificate type.</p>" +
       '<form id="qual-form" novalidate><div class="alert" role="alert"></div>' +
       '<div class="form-grid">' +
-        fieldHtml("Certificate type *",
-          '<select name="certificate_type_id" required>' + optionsHtml(
-            types.map(function (t) { return { value: t.id, label: t.name }; }),
-            "", "Choose type…") + "</select>") +
-        fieldHtml("Organization *",
-          inputHtml("organization", "text", "", ' required placeholder="AHA / Red Cross"')) +
+        orgCertFieldsHtml(organizations) +
         fieldHtml("Qualification expiry", inputHtml("expiry_date", "date")) +
         fieldHtml("Proof file *",
           '<input type="file" name="proof" required accept=".pdf,.jpg,.jpeg,.png,.webp">') +
@@ -1562,6 +1798,7 @@ async function viewMyQualifications(params, query, seq) {
         : '<p class="muted">No qualifications yet. Submit your first one above.</p>') +
     "</section>");
 
+  wireOrgCertDropdowns(document.getElementById("qual-form"), organizations);
   bindForm(document.getElementById("qual-form"), async function (form) {
     const fileInput = form.querySelector('input[name="proof"]');
     if (!fileInput.files.length) throw new Error("Please attach a proof file.");
@@ -1653,8 +1890,10 @@ async function viewDirectory(params, query, seq) {
       return '<span class="badge navy">' + esc(q.type_name) +
         (q.organization ? " · " + esc(q.organization) : "") + "</span>";
     }).join(" ");
-    return '<article class="card" style="margin-bottom:0"><h3>' + esc(p.name) + "</h3>" +
-      (p.phone ? '<p class="muted small">' + esc(p.phone) + "</p>" : "") +
+    return '<article class="card" style="margin-bottom:0"><h3>' + esc(p.name) +
+      (p.role === "admin" ? ' <span class="badge navy">Admin</span>' : "") + "</h3>" +
+      '<p class="muted small">' + esc(genderLabel(p.gender)) +
+      (p.phone ? "<br>" + esc(p.phone) : "") + "</p>" +
       "<p>" + (quals || '<span class="muted small">No approved qualifications listed.</span>') + "</p></article>";
   }).join("");
   setView(pageHead("Instructor directory") +
