@@ -6,5 +6,5 @@
 // classes.html both load this file. The Worker must allow this site's
 // origin in its ALLOWED_ORIGINS variable (CORS).
 window.PORTAL_CONFIG = {
-  API_BASE: "https://REPLACE-WITH-YOUR-WORKER.workers.dev",
+  API_BASE: "https://firstlifesavers-portal-api.firstlifesavers.workers.dev",
 };
