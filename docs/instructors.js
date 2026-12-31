@@ -51,6 +51,39 @@
     );
   }
 
+
+  // Live search over the loaded instructor cards (same as portal).
+  function wireSearch(total) {
+    var input = root.querySelector("[data-list-search]");
+    var clearBtn = root.querySelector("[data-list-clear]");
+    var countPill = root.querySelector("[data-list-count]");
+    var noMatches = root.querySelector("[data-list-no-matches]");
+    var cards = root.querySelectorAll(".instructor-card");
+    if (!input) return;
+    function apply() {
+      var query = input.value.trim().toLowerCase();
+      var terms = query.split(/\s+/).filter(Boolean);
+      var visible = 0;
+      cards.forEach(function (card) {
+        var haystack = card.textContent.toLowerCase();
+        var show = terms.every(function (t) {
+          return haystack.indexOf(t) !== -1;
+        });
+        card.hidden = !show;
+        if (show) visible += 1;
+      });
+      countPill.textContent = query ? visible + " of " + total : String(total);
+      clearBtn.hidden = !query;
+      noMatches.hidden = !(query && visible === 0);
+      noMatches.querySelector("[data-list-query]").textContent =
+        input.value.trim();
+    }
+    input.addEventListener("input", apply);
+    clearBtn.addEventListener("click", function () {
+      input.value = ""; apply(); input.focus();
+    });
+  }
+
   fetch(API_BASE + "/api/public/instructors")
     .then(function (res) {
       if (!res.ok) throw new Error("Could not load instructors.");
@@ -65,9 +98,27 @@
         return;
       }
       var items = data.items || [];
-      root.innerHTML = items.length
-        ? '<div class="grid cols-3">' + items.map(instructorCard).join("") + "</div>"
-        : '<section class="card"><p class="muted">No instructors listed yet.</p></section>';
+      if (!items.length) {
+        root.innerHTML =
+          '<section class="card"><p class="muted">No instructors listed yet.</p></section>';
+        return;
+      }
+      root.innerHTML =
+        '<div data-list-card><div class="list-head"><h2>Instructors ' +
+        '<span class="count-pill" data-list-count>' + items.length +
+        '</span></h2></div>' +
+        '<div class="list-tools"><div class="list-search">' +
+        '<input type="search" data-list-search autocomplete="off" ' +
+        'placeholder="Search name or qualification…" ' +
+        'aria-label="Search instructors">' +
+        '<button type="button" class="list-search-clear" data-list-clear ' +
+        'aria-label="Clear search" hidden>&times;</button></div></div>' +
+        '<div class="grid cols-3">' + items.map(instructorCard).join("") +
+        "</div>" +
+        '<p class="muted list-no-matches" data-list-no-matches hidden>' +
+        'No matches for “<span data-list-query></span>”. ' +
+        'Try a different search.</p></div>';
+      wireSearch(items.length);
     })
     .catch(function () {
       root.innerHTML =

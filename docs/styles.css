@@ -292,6 +292,31 @@ body.drawer-open { overflow: hidden; }
 }
 .card > h2:first-child, .card > h3:first-child { margin-top: 0; }
 .list-heading { margin: .2rem 0 1rem; }
+/* List header: title + count on the left, "+ Add ..." button at the
+   top right (so a long list never forces scrolling to the bottom),
+   search box full-width under it. Wraps cleanly on narrow phones. */
+.list-head {
+  display: flex; flex-wrap: wrap; gap: .6rem .75rem;
+  align-items: center; justify-content: space-between;
+  margin-bottom: .75rem;
+}
+.list-head h2 { margin: 0; min-width: 0; }
+.list-add-btn { flex: 0 0 auto; min-height: 46px; white-space: nowrap; }
+.list-tools { margin-bottom: 1rem; }
+.list-search { position: relative; }
+.list-search input[type="search"] {
+  width: 100%; box-sizing: border-box;
+  padding-right: 3rem; min-height: 48px;
+}
+.list-search-clear {
+  position: absolute; top: 50%; right: .35rem; transform: translateY(-50%);
+  width: 40px; height: 40px; border: 0; border-radius: 50%;
+  background: transparent; color: var(--muted);
+  font-size: 1.35rem; line-height: 1; cursor: pointer;
+}
+.list-search-clear:hover { color: var(--navy); background: #eef1f7; }
+.list-no-matches { margin: .5rem 0 0; }
+[data-list-card] [hidden] { display: none !important; }
 .count-pill {
   display: inline-block; vertical-align: middle;
   background: var(--navy); color: #fff; border-radius: 999px;

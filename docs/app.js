@@ -349,11 +349,147 @@ function pageHead(title, actionsHtml) {
 /* Management screens show the existing LIST first, then the add option
    below it (Abe's rule, same on every screen). The add form lives in a
    collapsible section so the list is what you see when the page opens;
-   it opens by itself when editing or when the list is empty. */
-function listSectionHtml(title, count, bodyHtml) {
-  return '<section class="card list-card"><h2>' + esc(title) +
-    ' <span class="count-pill">' + esc(count) + "</span></h2>" +
-    bodyHtml + "</section>";
+   it opens by itself when editing or when the list is empty.
+   Every list also gets, at its top (Abe, 2026-12-31): a prominent
+   "+ Add ..." button so a long list never forces scrolling to the
+   bottom, and a search box that filters the loaded list as you type.
+   opts: { addLabel, addHref, searchPlaceholder, search:false }.
+   Without addHref the top button opens the collapsible add section
+   below the list and focuses its first field (wireListTools). */
+function listHeadHtml(title, count, opts) {
+  opts = opts || {};
+  let addBtn = "";
+  if (opts.addLabel && opts.addHref) {
+    addBtn = '<a class="btn list-add-btn" href="' + esc(opts.addHref) +
+      '">+ ' + esc(opts.addLabel) + "</a>";
+  } else if (opts.addLabel) {
+    addBtn = '<button type="button" class="btn list-add-btn" data-open-add>' +
+      "+ " + esc(opts.addLabel) + "</button>";
+  }
+  const search = opts.search === false ? "" :
+    '<div class="list-tools"><div class="list-search">' +
+      '<input type="search" data-list-search autocomplete="off" ' +
+        'placeholder="' + esc(opts.searchPlaceholder || "Search…") + '" ' +
+        'aria-label="Search ' + esc(title) + '">' +
+      '<button type="button" class="list-search-clear" data-list-clear ' +
+        'aria-label="Clear search" hidden>&times;</button>' +
+    "</div></div>";
+  return '<div class="list-head"><h2>' + esc(title) +
+    ' <span class="count-pill" data-list-count>' + esc(count) +
+    "</span></h2>" + addBtn + "</div>" + search;
+}
+function listBodyHtml(bodyHtml) {
+  return '<div data-list-body>' + bodyHtml + "</div>" +
+    '<p class="muted list-no-matches" data-list-no-matches hidden>' +
+    'No matches for “<span data-list-query></span>”. ' +
+    "Try a different search.</p>";
+}
+function listSectionHtml(title, count, bodyHtml, opts) {
+  return '<section class="card list-card" data-list-card>' +
+    listHeadHtml(title, count, opts) + listBodyHtml(bodyHtml) + "</section>";
+}
+/* Same header/search for lists that are not one card (organization,
+   directory and job cards). The body is wrapped so search can scope
+   to it; mark each card with data-search-item. */
+function listScopeHtml(title, count, bodyHtml, opts) {
+  return '<div data-list-card>' + listHeadHtml(title, count, opts) +
+    listBodyHtml(bodyHtml) + "</div>";
+}
+/* Wire every list's search box + top Add button in the current view.
+   Filtering is client-side over the already-loaded rows/cards and
+   matches their visible text (name, email, phone, organization,
+   certificate, title, location, status, serial, ...). Rows keep
+   their action handlers; clearing restores the full list. */
+function wireListTools(root) {
+  (root || document).querySelectorAll("[data-list-card]").forEach(function (card) {
+    const body = card.querySelector("[data-list-body]");
+    const input = card.querySelector("[data-list-search]");
+    const clearBtn = card.querySelector("[data-list-clear]");
+    const countPill = card.querySelector("[data-list-count]");
+    const noMatches = card.querySelector("[data-list-no-matches]");
+    if (body && input) {
+      let items = Array.from(body.querySelectorAll("[data-search-item]"));
+      if (!items.length) {
+        items = Array.from(body.querySelectorAll("tbody tr"));
+      }
+      const total = items.length;
+      const apply = function () {
+        const query = input.value.trim().toLowerCase();
+        const terms = query.split(/\s+/).filter(Boolean);
+        let visible = 0;
+        items.forEach(function (item) {
+          const extra = item.getAttribute("data-search-text") || "";
+          const fieldValues = Array.from(
+            item.querySelectorAll("input, select, textarea")
+          ).map(function (f) { return f.value || ""; }).join(" ");
+          const haystack = (item.textContent + " " + extra + " " +
+            fieldValues).toLowerCase();
+          const show = terms.every(function (t) {
+            return haystack.includes(t);
+          });
+          item.hidden = !show;
+          if (show) visible += 1;
+        });
+        // Grouped lists (qualifications by organization): hide a group
+        // heading + table when none of its rows match.
+        body.querySelectorAll("table").forEach(function (table) {
+          const rows = Array.from(table.querySelectorAll("tbody tr"));
+          if (!rows.length) return;
+          const anyVisible = rows.some(function (r) { return !r.hidden; });
+          const wrap = table.closest(".table-wrap") || table;
+          wrap.hidden = !anyVisible;
+          const heading = wrap.previousElementSibling;
+          if (heading && heading.tagName === "H3") {
+            heading.hidden = !anyVisible;
+          }
+        });
+        if (countPill) {
+          countPill.textContent = query
+            ? visible + " of " + total : String(total);
+        }
+        if (clearBtn) clearBtn.hidden = !query;
+        if (noMatches) {
+          noMatches.hidden = !(query && visible === 0);
+          const q = noMatches.querySelector("[data-list-query]");
+          if (q) q.textContent = input.value.trim();
+        }
+      };
+      input.addEventListener("input", apply);
+      input.addEventListener("keydown", function (ev) {
+        if (ev.key === "Escape" && input.value) {
+          input.value = "";
+          apply();
+        }
+      });
+      if (clearBtn) {
+        clearBtn.addEventListener("click", function () {
+          input.value = "";
+          apply();
+          input.focus();
+        });
+      }
+    }
+    const addBtn = card.querySelector("[data-open-add]");
+    if (addBtn) {
+      addBtn.addEventListener("click", function () {
+        const view = document.getElementById("view") || document;
+        const target = Array.from(view.querySelectorAll("details.add-card"))
+          .find(function (el) {
+            return !!(card.compareDocumentPosition(el) &
+              Node.DOCUMENT_POSITION_FOLLOWING);
+          });
+        if (!target) return;
+        target.open = true;
+        target.scrollIntoView({ behavior: "smooth", block: "start" });
+        const first = target.querySelector(
+          ".add-body input:not([type=hidden]):not([type=file]), " +
+          ".add-body select, .add-body textarea");
+        if (first) {
+          setTimeout(function () { first.focus({ preventScroll: true }); }, 350);
+        }
+      });
+    }
+  });
 }
 function addSectionHtml(title, bodyHtml, open) {
   return '<details class="card add-card"' + (open ? " open" : "") + ">" +
@@ -726,6 +862,7 @@ function setView(html) {
   flashMsg = null;
   view.innerHTML = flashHtml + html;
   hydrateAvatars(view);
+  wireListTools(view);
   // Edit forms live below the list; when an Edit link was clicked, bring
   // the opened edit section into view instead of leaving it off-screen.
   if (/[?&]edit=/.test(location.hash)) {
@@ -1487,7 +1624,9 @@ async function viewAdminInstructors(params, query, seq) {
         ? '<div class="table-wrap"><table><thead><tr><th>Instructor</th><th>Status</th>' +
           "<th>Qualifications</th><th>Certificates</th><th>Directory</th><th>Actions</th>" +
           "</tr></thead><tbody>" + rows + "</tbody></table></div>"
-        : '<p class="muted">No instructors in this list yet. Add the first one below.</p>') +
+        : '<p class="muted">No instructors in this list yet. Add the first one below.</p>',
+      { addLabel: "Add instructor",
+        searchPlaceholder: "Search name, email, phone or qualification…" }) +
     addSectionHtml("Add instructor",
       '<form id="add-instructor-form" novalidate><div class="alert" role="alert"></div>' +
       '<div class="form-grid">' +
@@ -1753,7 +1892,9 @@ async function viewAdminQualifications(params, query, seq) {
         ? '<div class="table-wrap"><table><thead><tr><th>Instructor</th><th>Type</th>' +
           "<th>Organization</th><th>Expires</th><th>Status</th><th>Submitted</th><th>Actions</th>" +
           "</tr></thead><tbody>" + rows + "</tbody></table></div>"
-        : '<p class="muted">No qualifications in this list yet. Assign one below.</p>') +
+        : '<p class="muted">No qualifications in this list yet. Assign one below.</p>',
+      { addLabel: "Assign qualification",
+        searchPlaceholder: "Search instructor, certificate or organization…" }) +
     addSectionHtml("Assign what an instructor can teach",
       '<p class="muted small">Creates an approved qualification immediately, no proof needed. ' +
       "Pick the organization first — the certificate list only shows what that " +
@@ -1845,7 +1986,7 @@ async function viewAdminOrganizations(params, query, seq) {
     const typeOptions = orgTypes.map(function (x) {
       return { value: x.id, label: x.name };
     });
-    return '<section class="card"><h2>' + esc(org.display_name) +
+    return '<section class="card" data-search-item><h2>' + esc(org.display_name) +
       (org.short_name && org.name !== org.short_name
         ? ' <span class="muted small">' + esc(org.name) + "</span>" : "") +
       (org.active ? "" : ' <span class="badge amber">Inactive</span>') + "</h2>" +
@@ -1878,9 +2019,10 @@ async function viewAdminOrganizations(params, query, seq) {
   }).join("");
 
   setView(pageHead("Organizations") +
-    '<h2 class="list-heading">Organizations <span class="count-pill">' +
-      esc(organizations.length) + "</span></h2>" +
-    (cards || '<section class="card"><p class="muted">No organizations yet. Add the first one below.</p></section>') +
+    listScopeHtml("Organizations", organizations.length,
+      cards || '<section class="card"><p class="muted">No organizations yet. Add the first one below.</p></section>',
+      { addLabel: "Add organization",
+        searchPlaceholder: "Search organization or certificate…" }) +
     addSectionHtml("Add organization",
       '<form id="add-org-form" novalidate><div class="alert" role="alert"></div>' +
       '<div class="form-grid">' +
@@ -2020,7 +2162,9 @@ async function viewAdminCertTypes(params, query, seq) {
         ? '<div class="table-wrap"><table><thead><tr><th>Name</th><th>Code</th>' +
           "<th>Validity</th><th>Status</th><th>Actions</th></tr></thead><tbody>" +
           rows + "</tbody></table></div>"
-        : '<p class="muted">No certificate types yet. Add the first one below.</p>') +
+        : '<p class="muted">No certificate types yet. Add the first one below.</p>',
+      { addLabel: "Add certificate type",
+        searchPlaceholder: "Search name or code…" }) +
         addSectionHtml(editing ? "Edit certificate type" : "Add certificate type",
       '<form id="type-form" novalidate><div class="alert" role="alert"></div>' +
       '<div class="form-grid">' +
@@ -2100,7 +2244,8 @@ async function viewAdminEmails(params, query, seq) {
         ? '<div class="table-wrap"><table><thead><tr><th>To</th><th>Subject</th>' +
           "<th>Status</th><th>Provider</th><th>Queued</th><th>Sent</th></tr></thead><tbody>" +
           rows + "</tbody></table></div>"
-        : '<p class="muted">No emails in this list.</p>'));
+        : '<p class="muted">No emails in this list.</p>',
+      { searchPlaceholder: "Search email, subject or status…" }));
 
   document.getElementById("process-emails").addEventListener("click", function (ev) {
     ev.target.disabled = true;
@@ -2172,7 +2317,9 @@ async function viewMyQualifications(params, query, seq) {
         listSectionHtml("Your qualifications by organization", quals.length + impliedQuals.length,
       byOrg.size
         ? groupedHtml
-        : '<p class="muted">No qualifications yet. Submit your first one below.</p>') +
+        : '<p class="muted">No qualifications yet. Submit your first one below.</p>',
+      { addLabel: "Add a qualification",
+        searchPlaceholder: "Search certificate or organization…" }) +
     addSectionHtml("Add a qualification",
       '<p class="muted small">You can teach for multiple organizations — ' +
       "add one qualification per organization/certificate (for example BLS " +
@@ -2234,7 +2381,9 @@ async function viewTokens(params, query, seq) {
       ledger.length
         ? '<div class="table-wrap"><table><thead><tr><th>When</th><th>Change</th>' +
           "<th>Reason</th><th>Certificate</th></tr></thead><tbody>" + rows + "</tbody></table></div>"
-        : '<p class="muted">No token activity yet.</p>') +
+        : '<p class="muted">No token activity yet.</p>',
+      { addLabel: data.mode === "tokens" ? "Request tokens" : "",
+        searchPlaceholder: "Search reason or certificate…" }) +
         (data.mode === "tokens"
       ? addSectionHtml("Request more tokens",
         '<form id="token-request-form" novalidate><div class="alert" role="alert"></div>' +
@@ -2280,7 +2429,7 @@ async function viewDirectory(params, query, seq) {
     const quals = (p.qualifications || []).map(function (q) {
       return '<span class="badge navy">' + esc(qualSummaryLabel(q)) + "</span>";
     }).join(" ");
-    return '<article class="card" style="margin-bottom:0">' +
+    return '<article class="card" style="margin-bottom:0" data-search-item>' +
       '<div class="instructor-head">' + avatarHtml(p) +
       "<div><h3>" + esc(p.name) +
       (p.role === "admin" ? ' <span class="badge navy">Admin</span>' : "") + "</h3>" +
@@ -2289,22 +2438,19 @@ async function viewDirectory(params, query, seq) {
       "<p>" + (quals || '<span class="muted small">No approved qualifications listed.</span>') + "</p></article>";
   }).join("");
   setView(pageHead("Instructor directory") +
-    '<h2 class="list-heading">Instructors <span class="count-pill">' +
-      esc(people.length) + "</span></h2>" +
-    (people.length
-      ? '<div class="grid cols-3">' + cards + "</div>"
-      : emptyHtml("No instructors listed", "Nobody is in the directory yet.")));
+    listScopeHtml("Instructors", people.length,
+      people.length
+        ? '<div class="grid cols-3">' + cards + "</div>"
+        : emptyHtml("No instructors listed", "Nobody is in the directory yet."),
+      { searchPlaceholder: "Search name, phone or qualification…" }));
 }
 
 /* --------------------------------- Students ------------------------------ */
 
 async function viewStudents(params, query, seq) {
   setLoading();
-  const search = query.get("search") || "";
   const isAdmin = state.user.role === "admin";
-  const requests = [
-    api("/api/students" + (search ? "?search=" + encodeURIComponent(search) : "")),
-  ];
+  const requests = [api("/api/students")];
   if (isAdmin) requests.push(api("/api/admin/instructors?status=active"));
   const results = await Promise.all(requests);
   if (!stillCurrent(seq)) return;
@@ -2322,18 +2468,14 @@ async function viewStudents(params, query, seq) {
 
   setView(pageHead(isAdmin ? "Students" : "My students",
       '<a class="btn" href="#/issue">Issue certificate</a>') +
-    '<form class="toolbar" id="student-search">' +
-      '<input type="search" name="search" class="search-box" placeholder="Search name, email or phone…" value="' +
-        esc(search) + '">' +
-      '<button type="submit" class="btn secondary">Search</button>' +
-      (search ? '<a class="btn ghost" href="#/students">Clear</a>' : "") +
-    "</form>" +
         listSectionHtml(isAdmin ? "Students" : "My students", students.length,
       students.length
         ? '<div class="table-wrap"><table><thead><tr><th>Name</th><th>Email</th><th>Phone</th>' +
           (isAdmin ? "<th>Instructor</th>" : "") +
           "<th>Added</th><th></th></tr></thead><tbody>" + rows + "</tbody></table></div>"
-        : '<p class="muted">No students found. Add the first one below.</p>') +
+        : '<p class="muted">No students found. Add the first one below.</p>',
+      { addLabel: "Add student",
+        searchPlaceholder: "Search name, email or phone…" }) +
     addSectionHtml("Add student",
       '<form id="add-student-form" novalidate><div class="alert" role="alert"></div>' +
       '<div class="form-grid">' +
@@ -2348,11 +2490,6 @@ async function viewStudents(params, query, seq) {
           : "") +
       "</div>" +
       '<button type="submit" class="btn">Add student</button></form>', !students.length));
-  document.getElementById("student-search").addEventListener("submit", function (ev) {
-    ev.preventDefault();
-    const value = ev.target.search.value.trim();
-    location.hash = "#/students" + (value ? "?search=" + encodeURIComponent(value) : "");
-  });
   bindForm(document.getElementById("add-student-form"), async function (form) {
     const data = collect(form);
     if (data.instructor_id) data.instructor_id = idValue(data.instructor_id);
@@ -2564,10 +2701,8 @@ const CERT_FILTERS = [
 async function viewCertificates(params, query, seq) {
   setLoading();
   const filter = query.get("filter") || "all";
-  const search = query.get("search") || "";
-  const qs = "?filter=" + encodeURIComponent(filter) +
-    (search ? "&search=" + encodeURIComponent(search) : "");
-  const data = await api("/api/certificates" + qs);
+  const data = await api("/api/certificates?filter=" +
+    encodeURIComponent(filter));
   if (!stillCurrent(seq)) return;
   const certs = data.items || [];
   const role = state.user.role;
@@ -2576,34 +2711,23 @@ async function viewCertificates(params, query, seq) {
 
   const tabs = CERT_FILTERS.map(function (f) {
     return {
-      href: "#/certificates?filter=" + f.value +
-        (search ? "&search=" + encodeURIComponent(search) : ""),
+      href: "#/certificates?filter=" + f.value,
       label: f.label,
       active: filter === f.value,
     };
   });
 
-  setView(pageHead(title,
-      role !== "student" ? '<a class="btn" href="#/issue">Issue certificate</a>' : "") +
+  setView(pageHead(title) +
     tabsHtml(tabs) +
-    '<form class="toolbar" id="cert-search">' +
-      '<input type="search" name="search" class="search-box" placeholder="Search student, type or serial…" value="' +
-        esc(search) + '">' +
-      '<button type="submit" class="btn secondary">Search</button>' +
-      (search ? '<a class="btn ghost" href="#/certificates?filter=' + esc(filter) + '">Clear</a>' : "") +
-    "</form>" +
     listSectionHtml(title, certs.length,
       certificatesTable(certs, {
         canManage: role !== "student",
         showInstructor: role === "admin",
-      })));
+      }),
+      { addLabel: role !== "student" ? "Issue certificate" : "",
+        addHref: "#/issue",
+        searchPlaceholder: "Search student, certificate, serial or status…" }));
 
-  document.getElementById("cert-search").addEventListener("submit", function (ev) {
-    ev.preventDefault();
-    const value = ev.target.search.value.trim();
-    location.hash = "#/certificates?filter=" + encodeURIComponent(filter) +
-      (value ? "&search=" + encodeURIComponent(value) : "");
-  });
   wireCertActions(document.getElementById("view"));
 }
 
@@ -2790,7 +2914,9 @@ async function viewClasses(params, query, seq) {
         ? '<div class="table-wrap"><table><thead><tr><th>Class</th><th>When / where</th>' +
           "<th>Owner</th><th>Seats</th><th>Status</th><th>Actions</th></tr></thead><tbody>" +
           rows + "</tbody></table></div>"
-        : '<p class="muted">No classes yet. Create your first one below.</p>') +
+        : '<p class="muted">No classes yet. Create your first one below.</p>',
+      { addLabel: "Create a class",
+        searchPlaceholder: "Search title, location, owner or status…" }) +
     addSectionHtml(editing ? "Edit class" : "Create a class",
       classFormHtml(editing, types, instructors, isAdmin), !!editing || !classes.length));
   bindForm(document.getElementById("class-form"), async function (form) {
@@ -2884,7 +3010,9 @@ async function viewClassDetail(params, query, seq) {
       enrollments.length
         ? '<div class="table-wrap"><table><thead><tr><th>Name</th><th>Email</th><th>Phone</th>' +
           "<th>Status</th><th>Joined</th><th></th></tr></thead><tbody>" + rows + "</tbody></table></div>"
-        : '<p class="muted">Nobody has joined yet. Add a student below.</p>') +
+        : '<p class="muted">Nobody has joined yet. Add a student below.</p>',
+      { addLabel: "Add student",
+        searchPlaceholder: "Search name, email or phone…" }) +
         '<div class="grid cols-2">' +
     addSectionHtml("Add student manually",
       '<form id="add-enrollment-form" novalidate><div class="alert" role="alert"></div>' +
@@ -2964,7 +3092,7 @@ async function viewJobs(params, query, seq) {
         actions.push('<button type="button" class="btn small ghost" data-job-status="open" data-job-id="' + esc(job.id) + '">Reopen</button>');
       }
     }
-    return '<article class="card"><div class="page-head" style="margin-bottom:.4rem">' +
+    return '<article class="card" data-search-item><div class="page-head" style="margin-bottom:.4rem">' +
       "<h2>" + esc(job.title) + "</h2>" +
       "<span>" + statusBadge(job.status) +
         (mine ? ' <span class="badge green">Assigned to you</span>' : "") + "</span></div>" +
@@ -3005,11 +3133,12 @@ async function viewJobs(params, query, seq) {
     : "";
 
   setView(pageHead(isAdmin ? "Jobs" : "Open jobs") +
-    '<h2 class="list-heading">' + (isAdmin ? "Jobs" : "Open jobs") +
-      ' <span class="count-pill">' + esc(jobs.length) + "</span></h2>" +
-    (jobs.length ? jobCards
-      : emptyHtml("No jobs", isAdmin ? "Post the first job below."
-          : "No open jobs right now. Check back soon.")) +
+    listScopeHtml(isAdmin ? "Jobs" : "Open jobs", jobs.length,
+      jobs.length ? jobCards
+        : emptyHtml("No jobs", isAdmin ? "Post the first job below."
+            : "No open jobs right now. Check back soon."),
+      { addLabel: isAdmin ? "Post a job" : "",
+        searchPlaceholder: "Search title, location, certificate or status…" }) +
     adminForm);
 
   if (isAdmin) {

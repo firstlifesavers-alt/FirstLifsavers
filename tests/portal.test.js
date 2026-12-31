@@ -2063,7 +2063,7 @@ test('management screens show the list first, then the add option', () => {
   const pairs = [
     ['listSectionHtml("Instructors"', 'addSectionHtml("Add instructor"'],
     ['listSectionHtml("Qualifications"', 'addSectionHtml("Assign what an instructor can teach"'],
-    ['list-heading">Organizations', 'addSectionHtml("Add organization"'],
+    ['listScopeHtml("Organizations"', 'addSectionHtml("Add organization"'],
     ['listSectionHtml("Certificate types"', 'addSectionHtml(editing ? "Edit certificate type"'],
     ['listSectionHtml("Your qualifications by organization"', 'addSectionHtml("Add a qualification"'],
     ['listSectionHtml("Token history"', 'addSectionHtml("Request more tokens"'],
@@ -2071,7 +2071,7 @@ test('management screens show the list first, then the add option', () => {
     ['listSectionHtml(isAdmin ? "Classes"', 'addSectionHtml(editing ? "Edit class"'],
     ['listSectionHtml("Roster"', 'addSectionHtml("Add student manually"'],
     // Jobs: form const is defined first but rendered after the list.
-    ['list-heading">' + "' + (isAdmin ? \"Jobs\"", '    adminForm);'],
+    ['listScopeHtml(isAdmin ? "Jobs"', '    adminForm);'],
   ];
   for (const [listMarker, addMarker] of pairs) {
     const listAt = appJs.indexOf(listMarker);
@@ -2081,4 +2081,44 @@ test('management screens show the list first, then the add option', () => {
     assert.ok(listAt < addAt,
       `list must come before add: ${listMarker} vs ${addMarker}`);
   }
+});
+
+test('every list tab has a top Add button (where adding applies) and search', () => {
+  const appJs = readFileSync(new URL('../docs/app.js', import.meta.url), 'utf8');
+  // Shared machinery: header with top Add button + live search, wired
+  // for every rendered view, filtering loaded rows/cards in place.
+  for (const marker of [
+    'function listHeadHtml', 'data-open-add', 'data-list-search',
+    'data-list-clear', 'data-list-no-matches', 'function wireListTools',
+    'wireListTools(view)',
+  ]) {
+    assert.ok(appJs.includes(marker), `missing list-tools marker: ${marker}`);
+  }
+  // Top Add labels per screen (role-gated where needed).
+  for (const label of [
+    'addLabel: "Add instructor"',
+    'addLabel: "Assign qualification"',
+    'addLabel: "Add organization"',
+    'addLabel: "Add certificate type"',
+    'addLabel: "Add a qualification"',
+    'addLabel: data.mode === "tokens" ? "Request tokens" : ""',
+    'addLabel: "Add student"',
+    'addLabel: "Create a class"',
+    'addLabel: isAdmin ? "Post a job" : ""',
+    'addLabel: role !== "student" ? "Issue certificate" : ""',
+  ]) {
+    assert.ok(appJs.includes(label), `missing top Add button: ${label}`);
+  }
+  // Search placeholder on every list tab, incl. list-only ones
+  // (emails, directory, certificates).
+  const placeholders = appJs.match(/searchPlaceholder:/g) || [];
+  assert.ok(placeholders.length >= 12,
+    `expected search on all list tabs, found ${placeholders.length}`);
+  // Students/certificates use the one live search box, not the old
+  // server-search toolbars.
+  assert.ok(!appJs.includes('id="student-search"'), 'old student search gone');
+  assert.ok(!appJs.includes('id="cert-search"'), 'old certificate search gone');
+  // Card lists mark their cards as search items.
+  const items = appJs.match(/data-search-item/g) || [];
+  assert.ok(items.length >= 4, 'org/directory/job cards are search items');
 });
