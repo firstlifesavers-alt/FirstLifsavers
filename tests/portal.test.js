@@ -2556,8 +2556,13 @@ test('separate login + one-row header + design/approvals screens (markup)', () =
   const css = readFileSync(new URL('../docs/styles.css', import.meta.url), 'utf8');
   assert.ok(css.includes('.site-header .bar { flex-wrap: nowrap; }'),
     'public header is one row');
-  assert.ok(css.includes('.btn-instructor-login .login-icon'),
-    'mobile icon login');
+  assert.ok(css.includes(
+    '.site-header .wordmark-text, .topbar .wordmark-text { display: none; }'),
+    'mobile header shows only the heart icon, both buttons keep text');
+  assert.ok(classesHtml.includes(
+    '<span class="label-full">See my certificates</span>'));
+  assert.ok(classesHtml.includes(
+    '<span class="label-full">Instructor login</span>'));
   const codeGs = readFileSync(
     new URL('../google-apps-script/Code.gs', import.meta.url), 'utf8');
   for (const marker of ['GmailApp.sendEmail', 'EMAIL_SECRET', 'setupSheet',

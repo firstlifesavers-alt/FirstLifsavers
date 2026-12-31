@@ -697,7 +697,8 @@ function groupedNavHtml(user, currentPath, linkClass) {
 }
 
 function brandHtml(href) {
-  return '<a class="wordmark" href="' + esc(href) + '">' + LOGO_SVG +
+  return '<a class="wordmark" href="' + esc(href) +
+    '" aria-label="First LifeSavers portal">' + LOGO_SVG +
     '<span class="wordmark-text">First LifeSavers' +
     '<span class="wordmark-sub">Portal</span></span></a>';
 }
@@ -716,9 +717,9 @@ function userCardHtml(user) {
 
 const AUTH_PATHS = ["/login", "/instructor-login", "/student-login",
   "/signup-instructor", "/claim", "/setup"];
-/* Public header actions: ONE row always. "See my certificates" stays a
-   compact text button; instructor login is full text on desktop and a
-   red person-icon button on mobile so everything fits one row. */
+/* Public header actions: ONE row always, both buttons keep their
+   text. On mobile only the heart icon shows on the left (name text
+   hidden by CSS) so "See my certificates" + "Instructor login" fit. */
 function publicHeaderActionsHtml(currentPath) {
   const showStudent = currentPath !== "/student-login";
   const showInstructor = currentPath !== "/instructor-login";
