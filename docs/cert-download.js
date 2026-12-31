@@ -68,6 +68,33 @@
     ctx.restore();
   }
 
+  /* Real logo from Abe's logo pack, drawn into the certificate.
+     Falls back to the drawn heart + text if the image can't load
+     (e.g. offline), so downloads never break. */
+  var logoImages = { horizontal: null, stackedWhite: null };
+  function loadLogo(src) {
+    return new Promise(function (resolve) {
+      if (typeof Image === "undefined") { resolve(null); return; }
+      var img = new Image();
+      img.onload = function () { resolve(img); };
+      img.onerror = function () { resolve(null); };
+      img.src = src;
+    });
+  }
+  function loadLogos() {
+    if (logoImages.horizontal && logoImages.stackedWhite) {
+      return Promise.resolve(logoImages);
+    }
+    return Promise.all([
+      loadLogo("assets/logo-horizontal.svg"),
+      loadLogo("assets/logo-stacked-white.svg"),
+    ]).then(function (imgs) {
+      logoImages.horizontal = imgs[0];
+      logoImages.stackedWhite = imgs[1];
+      return logoImages;
+    });
+  }
+
   function fitFont(ctx, text, weight, startSize, maxWidth, family) {
     var size = startSize;
     while (size > 10) {
@@ -160,16 +187,20 @@
       ctx.fillStyle = RED; ctx.fillRect(-7, -7, 14, 14); ctx.restore();
     });
 
-    heart(ctx, cx - 252, 104, 54, RED);
-    ctx.fillStyle = NAVY;
-    ctx.font = "800 40px " + FONT;
-    ctx.textAlign = "left"; ctx.textBaseline = "middle";
-    try { ctx.letterSpacing = "1px"; } catch (e) { /* older browsers */ }
-    ctx.fillText("First ", cx - 212, 104);
-    var firstW = ctx.measureText("First ").width;
-    ctx.fillStyle = RED;
-    ctx.fillText("LifeSavers", cx - 212 + firstW, 104);
-    try { ctx.letterSpacing = "0px"; } catch (e) { /* ignore */ }
+    if (logoImages.horizontal) {
+      var logoW = 470, logoH = logoW * 555 / 3200;
+      ctx.drawImage(logoImages.horizontal, cx - logoW / 2, 104 - logoH / 2,
+        logoW, logoH);
+    } else {
+      heart(ctx, cx - 252, 104, 54, RED);
+      ctx.fillStyle = NAVY;
+      ctx.font = "800 40px " + FONT;
+      ctx.textAlign = "left"; ctx.textBaseline = "middle";
+      ctx.fillText("First ", cx - 212, 104);
+      var firstW = ctx.measureText("First ").width;
+      ctx.fillStyle = RED;
+      ctx.fillText("LifeSavers", cx - 212 + firstW, 104);
+    }
 
     // Rule with center diamond.
     ctx.strokeStyle = "#d9dee7"; ctx.lineWidth = 2;
@@ -274,12 +305,18 @@
     // Navy left band with heart + seal.
     ctx.fillStyle = NAVY; ctx.fillRect(0, 0, 300, H);
     ctx.fillStyle = RED; ctx.fillRect(300, 0, 8, H);
-    heart(ctx, 150, 128, 104, RED);
-    ctx.fillStyle = "#ffffff";
-    ctx.font = "800 34px " + FONT;
-    centered(ctx, "First", 150, 228);
-    ctx.fillStyle = "#ff8fa0";
-    centered(ctx, "LifeSavers", 150, 270);
+    if (logoImages.stackedWhite) {
+      var sw = 252, sh = sw * 947 / 2048;
+      ctx.drawImage(logoImages.stackedWhite, 150 - sw / 2, 196 - sh / 2,
+        sw, sh);
+    } else {
+      heart(ctx, 150, 128, 104, RED);
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "800 34px " + FONT;
+      centered(ctx, "First", 150, 228);
+      ctx.fillStyle = "#ff8fa0";
+      centered(ctx, "LifeSavers", 150, 270);
+    }
     seal(ctx, 150, 438, 82);
 
     var x = 356, maxW = W - x - 44;
@@ -414,8 +451,11 @@
   function generateCertificateFile(data, size, format) {
     var spec = SPECS[size] || SPECS.letter;
     var canvas = document.createElement("canvas");
-    var ready = (document.fonts && document.fonts.ready)
-      ? document.fonts.ready : Promise.resolve();
+    var ready = Promise.all([
+      (document.fonts && document.fonts.ready)
+        ? document.fonts.ready : Promise.resolve(),
+      loadLogos(),
+    ]);
     return ready.then(function () {
       drawCertificate(canvas, data, size);
       if (format === "png") {

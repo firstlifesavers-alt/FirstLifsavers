@@ -2561,8 +2561,26 @@ test('separate login + one-row header + design/approvals screens (markup)', () =
     'mobile header shows only the heart icon, both buttons keep text');
   assert.ok(classesHtml.includes(
     '<span class="label-full">See my certificates</span>'));
+  // Header button says just "Login" (form itself says Instructor).
   assert.ok(classesHtml.includes(
+    '<span class="label-full">Login</span>'));
+  assert.ok(!classesHtml.includes(
     '<span class="label-full">Instructor login</span>'));
+  // Real logo from Abe's logo pack: white horizontal in the navy
+  // header, heart icon only on mobile, stacked logo on login pages.
+  assert.ok(classesHtml.includes('assets/logo-horizontal-white.svg'));
+  assert.ok(appJs.includes('assets/logo-stacked.svg'));
+  assert.ok(appJs.includes('assets/logo-horizontal.svg'),
+    'certificates use the real horizontal logo');
+  for (const asset of ['logo-horizontal.svg', 'logo-horizontal-white.svg',
+    'logo-stacked.svg', 'logo-stacked-white.svg', 'logo-horizontal.png']) {
+    assert.ok(readFileSync(new URL(`../docs/assets/${asset}`,
+      import.meta.url)).length > 1000, `logo asset present: ${asset}`);
+  }
+  const certDownload = readFileSync(
+    new URL('../docs/cert-download.js', import.meta.url), 'utf8');
+  assert.ok(certDownload.includes('assets/logo-horizontal.svg'));
+  assert.ok(certDownload.includes('assets/logo-stacked-white.svg'));
   const codeGs = readFileSync(
     new URL('../google-apps-script/Code.gs', import.meta.url), 'utf8');
   for (const marker of ['GmailApp.sendEmail', 'EMAIL_SECRET', 'setupSheet',

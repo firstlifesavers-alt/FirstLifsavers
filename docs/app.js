@@ -246,7 +246,9 @@ function statusBadge(status) {
 /* --------------------------- Small HTML helpers -------------------------- */
 
 const LOGO_SVG =
-  '<img class="brand-mark" src="assets/favicon.svg" alt="" width="36" height="36">';
+  '<img class="brand-mark" src="assets/favicon.svg" alt="" width="36" height="36">' +
+  '<img class="brand-logo" src="assets/logo-horizontal-white.svg" ' +
+  'alt="First LifeSavers">';
 
 /* Small stroke icons (24x24) for nav, tabs and quick actions. */
 const ICON_PATHS = {
@@ -702,8 +704,7 @@ function groupedNavHtml(user, currentPath, linkClass) {
 function brandHtml(href) {
   return '<a class="wordmark" href="' + esc(href) +
     '" aria-label="First LifeSavers portal">' + LOGO_SVG +
-    '<span class="wordmark-text">First LifeSavers' +
-    '<span class="wordmark-sub">Portal</span></span></a>';
+    '<span class="wordmark-sub">Portal</span></a>';
 }
 
 function userCardHtml(user) {
@@ -722,7 +723,7 @@ const AUTH_PATHS = ["/login", "/instructor-login", "/student-login",
   "/signup-instructor", "/claim", "/setup"];
 /* Public header actions: ONE row always, both buttons keep their
    text. On mobile only the heart icon shows on the left (name text
-   hidden by CSS) so "See my certificates" + "Instructor login" fit. */
+   hidden by CSS) so "See my certificates" + "Login" fit. */
 function publicHeaderActionsHtml(currentPath) {
   const showStudent = currentPath !== "/student-login";
   const showInstructor = currentPath !== "/instructor-login";
@@ -737,7 +738,7 @@ function publicHeaderActionsHtml(currentPath) {
       ? '<a class="btn btn-login btn-instructor-login" href="#/instructor-login" ' +
         'aria-label="Instructor login" title="Instructor login">' +
         icon("user", "login-icon") +
-        '<span class="label-full">Instructor login</span></a>'
+        '<span class="label-full">Login</span></a>'
       : "") +
     "</nav>";
 }
@@ -871,8 +872,8 @@ function portalHero(title, subtitle) {
   return '<section class="portal-hero"><div class="portal-hero-text"><h1>' +
     esc(title) + "</h1>" +
     (subtitle ? "<p>" + esc(subtitle) + "</p>" : "") +
-    '</div><img class="portal-hero-mark" src="assets/favicon.svg" alt="" ' +
-    'width="72" height="72"></section>';
+    '</div><img class="portal-hero-logo" ' +
+    'src="assets/logo-horizontal-white.svg" alt="First LifeSavers"></section>';
 }
 function avatarPromptHtml() {
   if (!state.user || state.user.role === "student" || state.user.has_avatar) {
@@ -1072,7 +1073,8 @@ function viewLogin(params, query) {
 function authShellHtml(title, subtitle, cardHtml, points) {
   return '<div class="auth-shell">' +
     '<section class="auth-intro">' +
-      '<img class="auth-mark" src="assets/favicon.svg" alt="" width="64" height="64">' +
+      '<img class="auth-logo" src="assets/logo-stacked.svg" ' +
+      'alt="First LifeSavers">' +
       "<h1>" + title + "</h1><p>" + subtitle + "</p>" +
       '<ul class="auth-points">' + points.map(function (pt) {
         return "<li>" + icon(pt[0]) + "<span>" + esc(pt[1]) + "</span></li>";
@@ -3143,7 +3145,7 @@ function certificateHtml(cert) {
   const revoked = cert.status === "revoked";
   return '<div class="certificate-sheet"><div class="certificate-inner">' +
     (revoked ? '<div class="cert-stamp">Revoked</div>' : "") +
-    '<img class="cert-logo" src="assets/logo.svg" alt="First LifeSavers">' +
+    '<img class="cert-logo" src="assets/logo-horizontal.svg" alt="First LifeSavers">' +
     '<div class="cert-rule"><span></span><span class="cert-rule-diamond"></span><span></span></div>' +
     '<h2 class="cert-title">Certificate of Completion</h2>' +
     '<p class="cert-presented">This is to certify that</p>' +
@@ -3339,7 +3341,7 @@ function instructorCertificateHtml(cert) {
   });
   return '<div class="certificate-sheet"><div class="certificate-inner">' +
     (cert.expired ? '<div class="cert-stamp">Expired</div>' : "") +
-    '<img class="cert-logo" src="assets/logo.svg" alt="First LifeSavers">' +
+    '<img class="cert-logo" src="assets/logo-horizontal.svg" alt="First LifeSavers">' +
     '<div class="cert-rule"><span></span><span class="cert-rule-diamond"></span><span></span></div>' +
     '<h2 class="cert-title">Instructor Certificate</h2>' +
     '<p class="cert-presented">This is to certify that</p>' +

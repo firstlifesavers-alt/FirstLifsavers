@@ -1,7 +1,7 @@
 /* First LifeSavers — public page header session state.
    The public pages (classes, instructors, certificate sample) always
    show a clear way in:
-   - Logged out: "See my certificates" + "Instructor login" (in the HTML).
+   - Logged out: "See my certificates" + "Login" (in the HTML).
    - Logged in: who you are + "Open portal" (or "My certificates" for
      students) + "Log out", so there is never a header with no login /
      switch-account option. */

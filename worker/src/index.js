@@ -296,8 +296,10 @@ function textToHtml(text) {
   }).join('');
   return '<div style="font-family:Arial,Helvetica,sans-serif;color:#182945;' +
     'font-size:16px;line-height:1.5;max-width:560px">' +
-    '<div style="font-weight:700;font-size:20px;margin-bottom:16px">' +
-    'First <span style="color:#D3213A">LifeSavers</span></div>' +
+    '<div style="margin-bottom:16px">' +
+    '<img src="https://app.firstlifesavers.com/assets/logo-horizontal.png" ' +
+    'alt="First LifeSavers" width="280" ' +
+    'style="display:block;width:280px;max-width:100%;height:auto"></div>' +
     paragraphs + '</div>';
 }
 

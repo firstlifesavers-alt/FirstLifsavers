@@ -543,7 +543,7 @@ tr:last-child td { border-bottom: 0; }
 /* ---------- Certificate sheet ---------- */
 /* One design, used by the portal print view (#/certificate/:id) and by
    certificate-sample.html. Brand red #D3213A / navy #182945, double border,
-   copied First LifeSavers logo (assets/logo.svg), seal, signature line. */
+   First LifeSavers logo (assets/logo-horizontal.svg), seal, signature line. */
 
 .certificate-sheet {
   background: #fff;
@@ -996,7 +996,7 @@ tr:last-child td { border-bottom: 0; }
 /* ---------- Public header: ONE row (Abe, 2026-12-31) ----------
    Desktop: heart icon + "First LifeSavers" text left, both full
    text buttons right. Mobile: ONLY the heart icon on the left (no
-   name text), so "See my certificates" + "Instructor login" both
+   name text), so "See my certificates" + "Login" both
    fit with their text on the same single row at 320px. Logged-in
    mobile top bar likewise shows only the heart icon, leaving room
    for bell / profile / log out. */
@@ -1154,3 +1154,34 @@ tr:last-child td { border-bottom: 0; }
 .feedback-admin-item { flex-direction: column; align-items: stretch; }
 .feedback-admin-item .main { min-width: 0; }
 .feedback-admin-item .btn-row { flex-wrap: wrap; margin-top: .5rem; }
+
+/* ---------- Real logo (Abe's logo pack, 2026-12-31) ----------
+   Desktop headers/sidebar/drawer: horizontal logo, white-text
+   variant on the navy background (navy "First" would vanish).
+   Mobile header: heart icon only, per Abe, so both buttons fit.
+   Login pages: stacked logo. Certificates: horizontal logo. */
+.wordmark .brand-mark { display: none; }
+.brand-logo { height: 34px; width: auto; display: block; flex: 0 1 auto;
+  min-width: 0; }
+.wordmark .wordmark-sub { align-self: center; }
+.sidebar-brand .brand-logo { height: auto; width: 196px; max-width: 100%; }
+.sidebar-brand .wordmark { flex-wrap: wrap; }
+.drawer-head .brand-logo { height: 28px; }
+.auth-logo { display: block; width: min(300px, 82vw); height: auto;
+  margin-bottom: 1rem; }
+.portal-hero-logo { flex: 0 1 auto; width: min(250px, 38vw); height: auto;
+  opacity: .96; }
+@media (max-width: 899px) {
+  .auth-logo { margin: 0 auto .8rem; width: min(240px, 70vw); }
+}
+@media (max-width: 640px) {
+  .wordmark .brand-logo, .wordmark .wordmark-sub { display: none; }
+  .wordmark .brand-mark { display: block; }
+  .portal-hero-logo { display: none; }
+}
+@media (max-width: 640px) {
+  /* The drawer has room, so it keeps the full logo. */
+  .drawer-head .brand-logo { display: block; height: 26px; }
+  .drawer-head .brand-mark { display: none; }
+  .drawer-head .wordmark-sub { display: none; }
+}
