@@ -50,7 +50,12 @@ echo "==> Ensuring R2 bucket '$BUCKET_NAME' exists"
 if wrangler r2 bucket list 2>/dev/null | grep -q "$BUCKET_NAME"; then
   echo "    already exists"
 else
-  wrangler r2 bucket create "$BUCKET_NAME" || true
+  if ! wrangler r2 bucket create "$BUCKET_NAME"; then
+    echo "ERROR: could not create R2 bucket. If Cloudflare says 'Please enable R2" >&2
+    echo "through the Cloudflare Dashboard', open dash.cloudflare.com -> R2 Object" >&2
+    echo "Storage and enable R2 (free tier), then re-run this workflow." >&2
+    exit 1
+  fi
 fi
 
 echo "==> Writing wrangler.toml"
