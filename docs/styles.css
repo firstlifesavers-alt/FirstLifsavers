@@ -992,3 +992,68 @@ tr:last-child td { border-bottom: 0; }
 .chat-attach-preview img {
   width: 56px; height: 56px; object-fit: cover; border-radius: 8px;
 }
+
+/* ---------- Public header: ONE row (Abe, 2026-12-31) ----------
+   Logo left, buttons right on the same row — never a second button
+   row. Desktop: "See my certificates" + "Instructor login" text.
+   Mobile: compact "My certificates" text button + red person-icon
+   instructor login button, so it all fits at 320px. */
+.site-header .bar { flex-wrap: nowrap; }
+.header-actions { flex-wrap: nowrap; }
+.header-actions .btn { min-height: 44px; display: inline-flex;
+  align-items: center; justify-content: center; }
+.btn-instructor-login .login-icon { display: none; }
+.label-short { display: none; }
+@media (max-width: 640px) {
+  .site-header .bar { padding: .45rem .6rem; gap: .4rem; }
+  .wordmark { font-size: .88rem; gap: .4rem; min-height: 44px; }
+  .brand-mark { width: 30px; height: 30px; }
+  .header-actions { gap: .4rem; margin-left: auto; }
+  .header-actions .btn-my-certs {
+    padding: .5rem .65rem; font-size: .8rem; white-space: nowrap;
+  }
+  .label-full { display: none; }
+  .label-short { display: inline; }
+  .btn-instructor-login {
+    width: 44px; height: 44px; min-height: 44px; padding: 0;
+    border-radius: 50%; flex: 0 0 auto;
+  }
+  .btn-instructor-login .login-icon {
+    display: block; width: 22px; height: 22px;
+  }
+  .header-actions .btn-header-ghost:not(.btn-my-certs) {
+    padding: .5rem .6rem; font-size: .78rem;
+  }
+}
+@media (max-width: 360px) {
+  .wordmark { font-size: .8rem; }
+  .header-actions .btn-my-certs { font-size: .75rem; padding: .5rem .55rem; }
+}
+/* Old two-row classes header rules are superseded by the one-row rules
+   above (kept selectors harmless: bar no longer wraps). */
+@media (max-width: 640px) {
+  .classes-header .bar { flex-wrap: nowrap; row-gap: 0; }
+  .classes-header .header-actions {
+    order: 0; width: auto; margin-left: auto; gap: .4rem;
+  }
+  .classes-header .header-actions .btn {
+    flex: 0 0 auto; min-height: 44px;
+  }
+  .classes-header .header-actions .btn-login { flex: 0 0 auto; }
+  .public-header:not(.classes-header) .wordmark-text { display: flex; }
+}
+
+/* Certificate design previews scale to the card on any screen. */
+.cert-preview { overflow-x: auto; }
+.cert-preview .certificate-sheet { min-width: 560px; }
+@media (max-width: 640px) {
+  .cert-preview .certificate-sheet { min-width: 480px; }
+}
+.cert-type-small { font-size: 1.15rem; line-height: 1.45; }
+.notifications-card .list-item p { margin: .15rem 0 0; }
+@media print {
+  body[data-print-preview="student"] [data-preview="instructor"],
+  body[data-print-preview="instructor"] [data-preview="student"] {
+    display: none !important;
+  }
+}

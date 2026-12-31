@@ -2122,3 +2122,446 @@ test('every list tab has a top Add button (where adding applies) and search', ()
   const items = appJs.match(/data-search-item/g) || [];
   assert.ok(items.length >= 4, 'org/directory/job cards are search items');
 });
+
+// ------------------------------------------------- 2026-12-31 build tests
+
+test('instructor certificate: issued on approval, 1-year expiry, admin too', async () => {
+  const env = makeEnv();
+  const admin = await setupAdmin(env);
+  const me = await req(env, 'GET', '/api/auth/me', { token: admin.token });
+  assert.ok(me.json.user.instructor_certificate, 'admin gets a certificate');
+  assert.match(me.json.user.instructor_certificate.serial, /^FLS-INST-/);
+
+  const inst = await makeInstructor(env, admin.token, 'cert1@example.com');
+  const mine = await req(env, 'GET', '/api/my/instructor-certificate',
+    { token: inst.token });
+  assert.equal(mine.status, 200);
+  assert.equal(mine.json.item.expired, false);
+  const issued = new Date(mine.json.item.issued_date + 'T00:00:00Z');
+  const expiry = new Date(mine.json.item.expiry_date + 'T00:00:00Z');
+  const days = (expiry - issued) / 86400000;
+  assert.ok(days >= 364 && days <= 366, `one year validity, got ${days}d`);
+
+  // Admin can view any instructor certificate; students cannot.
+  const adminView = await req(env, 'GET',
+    `/api/admin/instructors/${inst.id}/instructor-certificate`,
+    { token: admin.token });
+  assert.equal(adminView.status, 200);
+  assert.equal(adminView.json.item.serial, mine.json.item.serial);
+
+  // Verify by serial.
+  const verify = await req(env, 'GET',
+    `/api/certificates/verify/${mine.json.item.serial}`);
+  assert.equal(verify.json.valid, true);
+  assert.match(verify.json.type_name, /Instructor Certificate/);
+});
+
+test('instructor certificate expiry blocks issuing + classes; admin renews', async () => {
+  const env = makeEnv();
+  const admin = await setupAdmin(env);
+  const inst = await makeInstructor(env, admin.token, 'expired@example.com');
+  const cpr = await typeId(env, 'CPR-AED');
+  await req(env, 'PATCH', `/api/admin/instructors/${inst.id}`,
+    { token: admin.token, body: { certificate_mode: 'free' } });
+  await qualifyInstructor(env, admin.token, inst, cpr);
+
+  // Expire the instructor certificate directly in the DB.
+  env.DB._db.prepare(
+    "UPDATE instructor_certificates SET expiry_date = '2020-01-01' WHERE user_id = ?")
+    .run(inst.id);
+
+  const issue = await req(env, 'POST', '/api/certificates', {
+    token: inst.token,
+    body: { new_student: { name: 'S', email: 's1@example.com' }, certificate_type_id: cpr },
+  });
+  assert.equal(issue.status, 403);
+  assert.match(issue.json.error, /instructor certificate expired/i);
+
+  const cls = await req(env, 'POST', '/api/classes', {
+    token: inst.token,
+    body: { title: 'CPR class', starts_at: futureDate(7) },
+  });
+  assert.equal(cls.status, 403);
+  assert.match(cls.json.error, /expired/i);
+
+  // Login + viewing own data still work; banner data present.
+  const login = await req(env, 'POST', '/api/auth/login', {
+    body: { email: 'expired@example.com', password: 'instpass1', login_type: 'instructor' },
+  });
+  assert.equal(login.status, 200);
+  assert.equal(login.json.user.instructor_certificate.expired, true);
+
+  // Admin sees expired filter, renews: expiry = today + 1 year, log kept.
+  const expiredList = await req(env, 'GET',
+    '/api/admin/instructors?status=expired', { token: admin.token });
+  assert.ok(expiredList.json.items.some((i) => i.id === inst.id));
+  const renew = await req(env, 'POST',
+    `/api/admin/instructors/${inst.id}/renew-instructor-certificate`,
+    { token: admin.token, body: {} });
+  assert.equal(renew.status, 200);
+  assert.equal(renew.json.item.expired, false);
+  assert.ok(renew.json.item.expiry_date > futureDate(360));
+  assert.equal(renew.json.renewals.length, 1);
+  assert.equal(renew.json.renewals[0].previous_expiry_date, '2020-01-01');
+
+  // Issuing works again; renewal email queued.
+  const issue2 = await req(env, 'POST', '/api/certificates', {
+    token: inst.token,
+    body: { new_student: { name: 'S', email: 's1@example.com' }, certificate_type_id: cpr },
+  });
+  assert.equal(issue2.status, 201, JSON.stringify(issue2.json));
+  const emails = await req(env, 'GET', '/api/admin/emails?status=queued',
+    { token: admin.token });
+  assert.ok(emails.json.items.some(
+    (e) => e.to_email === 'expired@example.com' && /renewed/i.test(e.subject)));
+});
+
+test('early renewal extends from current expiry (no lost time)', async () => {
+  const env = makeEnv();
+  const admin = await setupAdmin(env);
+  const inst = await makeInstructor(env, admin.token, 'early@example.com');
+  const before = await req(env, 'GET', '/api/my/instructor-certificate',
+    { token: inst.token });
+  const renew = await req(env, 'POST',
+    `/api/admin/instructors/${inst.id}/renew-instructor-certificate`,
+    { token: admin.token, body: {} });
+  const expected = new Date(before.json.item.expiry_date + 'T00:00:00Z');
+  expected.setUTCFullYear(expected.getUTCFullYear() + 1);
+  assert.equal(renew.json.item.expiry_date,
+    expected.toISOString().slice(0, 10));
+});
+
+test('gmail email: payload shape, secret, success/failure, queue unconfigured', async () => {
+  const env = makeEnv();
+  const admin = await setupAdmin(env);
+  const cpr = await typeId(env, 'CPR-AED');
+  await req(env, 'POST', '/api/certificates', {
+    token: admin.token,
+    body: { new_student: { name: 'Mail', email: 'mail2@example.com' }, certificate_type_id: cpr },
+  });
+
+  // Unconfigured: stays queued, status says Gmail not connected.
+  const list = await req(env, 'GET', '/api/admin/emails', { token: admin.token });
+  assert.equal(list.json.email.gmail_configured, false);
+  assert.ok(list.json.email.counts.queued >= 1);
+  const skipped = await req(env, 'POST', '/api/admin/emails/process',
+    { token: admin.token, body: {} });
+  assert.equal(skipped.json.sent, 0);
+  assert.match(skipped.json.message, /Gmail is not connected/i);
+  const testQueued = await req(env, 'POST', '/api/admin/emails/test',
+    { token: admin.token, body: {} });
+  assert.equal(testQueued.json.status, 'queued');
+  assert.match(testQueued.json.message, /not connected/i);
+
+  // Configured: mocked Apps Script endpoint receives the full payload.
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    return new Response(JSON.stringify({ ok: true, status: 'sent', remainingQuota: 499 }),
+      { status: 200 });
+  };
+  try {
+    env.GMAIL_SCRIPT_URL = 'https://script.google.com/macros/s/TEST/exec';
+    env.GMAIL_SCRIPT_SECRET = 'test-gmail-secret';
+    const processed = await req(env, 'POST', '/api/admin/emails/process',
+      { token: admin.token, body: {} });
+    assert.equal(processed.json.failed, 0);
+    assert.ok(processed.json.sent >= 2);
+    assert.equal(calls[0].url, env.GMAIL_SCRIPT_URL);
+    const payload = JSON.parse(calls[0].init.body);
+    assert.equal(payload.secret, 'test-gmail-secret');
+    assert.equal(payload.senderName, 'First LifeSavers');
+    assert.equal(payload.to, 'mail2@example.com');
+    assert.match(payload.subject, /certificate/i);
+    assert.match(payload.htmlBody, /First/);
+    assert.match(payload.textBody, /Serial:/);
+    assert.match(payload.textBody, /student-login|claim\?token=/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  const sent = await req(env, 'GET', '/api/admin/emails?status=sent',
+    { token: admin.token });
+  assert.ok(sent.json.items.every((e) => e.provider === 'gmail'));
+  assert.equal(sent.json.email.gmail_configured, true);
+
+  // Failure response marks the email failed with the error.
+  globalThis.fetch = async () => new Response(
+    JSON.stringify({ ok: false, error: 'Quota exceeded' }), { status: 200 });
+  try {
+    const testFail = await req(env, 'POST', '/api/admin/emails/test',
+      { token: admin.token, body: { to: 'abe@example.com' } });
+    assert.equal(testFail.json.status, 'failed');
+    assert.match(testFail.json.error, /Quota exceeded/);
+  } finally {
+    globalThis.fetch = originalFetch;
+    delete env.GMAIL_SCRIPT_URL;
+    delete env.GMAIL_SCRIPT_SECRET;
+  }
+});
+
+test('separate logins: role rejection both ways, old login still works', async () => {
+  const env = makeEnv();
+  const admin = await setupAdmin(env);
+  const inst = await makeInstructor(env, admin.token, 'sep-inst@example.com');
+  const cpr = await typeId(env, 'CPR-AED');
+  await req(env, 'POST', '/api/certificates', {
+    token: admin.token,
+    body: { new_student: { name: 'Stu', email: 'sep-stu@example.com' }, certificate_type_id: cpr },
+  });
+  // Student claims account via token from DB (invite email link).
+  const claimRow = env.DB._db.prepare(
+    "SELECT token_hash FROM claim_tokens WHERE email = 'sep-stu@example.com' AND used_at IS NULL")
+    .get();
+  assert.ok(claimRow, 'invite claim token created on issue');
+  // Recover raw token from queued email body.
+  const emails = await req(env, 'GET', '/api/admin/emails', { token: admin.token });
+  assert.ok(emails.json.items.some((e) => e.to_email === 'sep-stu@example.com'));
+
+  // Instructor credentials at student login -> directed to instructor login.
+  const wrongDoor1 = await req(env, 'POST', '/api/auth/login', {
+    body: { email: 'sep-inst@example.com', password: 'instpass1', login_type: 'student' },
+  });
+  assert.equal(wrongDoor1.status, 403);
+  assert.match(wrongDoor1.json.error, /instructor login/i);
+
+  // Claim the student account using a fresh claim request token in email.
+  await req(env, 'POST', '/api/auth/student-claim-request',
+    { body: { email: 'sep-stu@example.com' } });
+  const outbox = env.DB._db.prepare(
+    "SELECT body FROM email_outbox WHERE to_email = 'sep-stu@example.com' ORDER BY id DESC")
+    .get();
+  const raw = outbox.body.match(/claim\?token=([A-Za-z0-9_-]+)/)[1];
+  const claim = await req(env, 'POST', '/api/auth/student-claim',
+    { body: { token: raw, password: 'studentpass1' } });
+  assert.equal(claim.status, 200, JSON.stringify(claim.json));
+  assert.equal(claim.json.user.role, 'student');
+
+  // Student credentials at instructor login -> directed to See my certificates.
+  const wrongDoor2 = await req(env, 'POST', '/api/auth/login', {
+    body: { email: 'sep-stu@example.com', password: 'studentpass1', login_type: 'instructor' },
+  });
+  assert.equal(wrongDoor2.status, 403);
+  assert.match(wrongDoor2.json.error, /See my certificates/);
+
+  // Correct doors + legacy combined login.
+  const stuLogin = await req(env, 'POST', '/api/auth/login', {
+    body: { email: 'sep-stu@example.com', password: 'studentpass1', login_type: 'student' },
+  });
+  assert.equal(stuLogin.status, 200);
+  const legacy = await req(env, 'POST', '/api/auth/login', {
+    body: { email: 'sep-stu@example.com', password: 'studentpass1' },
+  });
+  assert.equal(legacy.status, 200);
+
+  // Student session cannot use instructor APIs.
+  const students = await req(env, 'GET', '/api/students', { token: stuLogin.json.token });
+  assert.equal(students.status, 403);
+  const myCerts = await req(env, 'GET', '/api/certificates', { token: stuLogin.json.token });
+  assert.equal(myCerts.status, 200);
+  assert.equal(myCerts.json.items.length, 1);
+  void inst;
+});
+
+test('student invite on add + resend + magic sign-in link', async () => {
+  const env = makeEnv();
+  const admin = await setupAdmin(env);
+  const created = await req(env, 'POST', '/api/students', {
+    token: admin.token,
+    body: { name: 'Invitee', email: 'invitee@example.com', phone: '555-1' },
+  });
+  assert.equal(created.status, 201);
+  assert.equal(created.json.item.has_account, false);
+  const inviteEmail = env.DB._db.prepare(
+    "SELECT body FROM email_outbox WHERE to_email = 'invitee@example.com' ORDER BY id DESC")
+    .get();
+  assert.match(inviteEmail.body, /claim\?token=/);
+
+  const resend = await req(env, 'POST',
+    `/api/students/${created.json.item.id}/invite`,
+    { token: admin.token, body: {} });
+  assert.equal(resend.status, 200);
+  assert.equal(resend.json.has_account, false);
+
+  const latest = env.DB._db.prepare(
+    "SELECT body FROM email_outbox WHERE to_email = 'invitee@example.com' ORDER BY id DESC")
+    .get();
+  const raw = latest.body.match(/claim\?token=([A-Za-z0-9_-]+)/)[1];
+  const claim = await req(env, 'POST', '/api/auth/student-claim',
+    { body: { token: raw, password: 'studentpass1' } });
+  assert.equal(claim.status, 200);
+
+  // Magic link: request, use once, reuse rejected, rate limit generic.
+  const magicReq = await req(env, 'POST', '/api/auth/student-magic-link-request',
+    { body: { email: 'invitee@example.com' } });
+  assert.equal(magicReq.status, 200);
+  const magicEmail = env.DB._db.prepare(
+    "SELECT body FROM email_outbox WHERE to_email = 'invitee@example.com' ORDER BY id DESC")
+    .get();
+  const magicRaw = magicEmail.body.match(/student-login\?token=([A-Za-z0-9_-]+)/)[1];
+  const magic = await req(env, 'POST', '/api/auth/student-magic-link',
+    { body: { token: magicRaw } });
+  assert.equal(magic.status, 200);
+  assert.equal(magic.json.user.role, 'student');
+  const reuse = await req(env, 'POST', '/api/auth/student-magic-link',
+    { body: { token: magicRaw } });
+  assert.equal(reuse.status, 400);
+
+  // Unknown email: same generic message, no enumeration.
+  const unknown = await req(env, 'POST', '/api/auth/student-magic-link-request',
+    { body: { email: 'nobody@example.com' } });
+  assert.equal(unknown.status, 200);
+  assert.equal(unknown.json.message, magicReq.json.message);
+});
+
+test('certificate approval: global on, pending not valid, approve activates', async () => {
+  const env = makeEnv();
+  const admin = await setupAdmin(env);
+  const inst = await makeInstructor(env, admin.token, 'appr@example.com');
+  const cpr = await typeId(env, 'CPR-AED');
+  await req(env, 'PATCH', `/api/admin/instructors/${inst.id}`,
+    { token: admin.token, body: { certificate_mode: 'tokens' } });
+  await req(env, 'POST', `/api/admin/instructors/${inst.id}/tokens`,
+    { token: admin.token, body: { amount: 8 } });
+  await qualifyInstructor(env, admin.token, inst, cpr);
+
+  // Default OFF: instant issue.
+  const instant = await req(env, 'POST', '/api/certificates', {
+    token: inst.token,
+    body: { new_student: { name: 'A', email: 'a1@example.com' }, certificate_type_id: cpr },
+  });
+  assert.equal(instant.json.item.status, 'active');
+
+  // Global ON: pending, token charged, verify not valid, admin notified.
+  await req(env, 'PATCH', '/api/admin/settings',
+    { token: admin.token, body: { certificates_need_admin_approval: true } });
+  const pending = await req(env, 'POST', '/api/certificates', {
+    token: inst.token,
+    body: { new_student: { name: 'B', email: 'b1@example.com' }, certificate_type_id: cpr },
+  });
+  assert.equal(pending.status, 201);
+  assert.equal(pending.json.item.status, 'pending_approval');
+  const verify = await req(env, 'GET',
+    `/api/certificates/verify/${pending.json.item.serial}`);
+  assert.equal(verify.json.valid, false);
+  assert.equal(verify.json.status, 'pending_approval');
+
+  const approvals = await req(env, 'GET', '/api/admin/certificate-approvals',
+    { token: admin.token });
+  assert.equal(approvals.json.items.length, 1);
+  const notifs = await req(env, 'GET', '/api/notifications', { token: admin.token });
+  assert.ok(notifs.json.items.some((n) => n.type === 'certificate_approval'));
+  const unread = await req(env, 'GET', '/api/notifications/unread-count',
+    { token: admin.token });
+  assert.equal(unread.json.pending_certificate_approvals, 1);
+
+  // Student sees pending; active filter excludes it.
+  const activeList = await req(env, 'GET', '/api/certificates?filter=active',
+    { token: inst.token });
+  assert.ok(!activeList.json.items.some((c) => c.id === pending.json.item.id));
+
+  const approve = await req(env, 'POST',
+    `/api/admin/certificate-approvals/${pending.json.item.id}/approve`,
+    { token: admin.token, body: {} });
+  assert.equal(approve.status, 200);
+  assert.equal(approve.json.item.status, 'active');
+  const verify2 = await req(env, 'GET',
+    `/api/certificates/verify/${pending.json.item.serial}`);
+  assert.equal(verify2.json.valid, true);
+  const studentEmail = env.DB._db.prepare(
+    "SELECT body FROM email_outbox WHERE to_email = 'b1@example.com' ORDER BY id DESC")
+    .get();
+  assert.match(studentEmail.body, /approved and is now valid/);
+  assert.match(studentEmail.body, /student-login|claim\?token=/);
+});
+
+test('certificate approval: reject refunds token; per-instructor overrides', async () => {
+  const env = makeEnv();
+  const admin = await setupAdmin(env);
+  const inst = await makeInstructor(env, admin.token, 'rej@example.com');
+  const cpr = await typeId(env, 'CPR-AED');
+  await req(env, 'POST', `/api/admin/instructors/${inst.id}/tokens`,
+    { token: admin.token, body: { amount: 2 } });
+  await qualifyInstructor(env, admin.token, inst, cpr);
+
+  // Per-instructor "always" while global is OFF.
+  await req(env, 'PATCH', `/api/admin/instructors/${inst.id}`, {
+    token: admin.token, body: { certificate_approval_mode: 'always' },
+  });
+  const pending = await req(env, 'POST', '/api/certificates', {
+    token: inst.token,
+    body: { new_student: { name: 'C', email: 'c1@example.com' }, certificate_type_id: cpr },
+  });
+  assert.equal(pending.json.item.status, 'pending_approval');
+  let tokens = await req(env, 'GET', '/api/my/tokens', { token: inst.token });
+  assert.equal(tokens.json.balance, 1);
+
+  const reject = await req(env, 'POST',
+    `/api/admin/certificate-approvals/${pending.json.item.id}/reject`,
+    { token: admin.token, body: { reason: 'Wrong course date' } });
+  assert.equal(reject.status, 200);
+  assert.equal(reject.json.item.status, 'rejected');
+  assert.equal(reject.json.item.approval_reason, 'Wrong course date');
+  tokens = await req(env, 'GET', '/api/my/tokens', { token: inst.token });
+  assert.equal(tokens.json.balance, 2, 'token refunded on reject');
+  const verify = await req(env, 'GET',
+    `/api/certificates/verify/${pending.json.item.serial}`);
+  assert.equal(verify.json.valid, false);
+  assert.equal(verify.json.status, 'rejected');
+  const instNotifs = await req(env, 'GET', '/api/notifications',
+    { token: inst.token });
+  assert.ok(instNotifs.json.items.some(
+    (n) => n.type === 'certificate_rejected' && /Wrong course date/.test(n.body)));
+
+  // Per-instructor "never" while global is ON: instant issue.
+  await req(env, 'PATCH', '/api/admin/settings',
+    { token: admin.token, body: { certificates_need_admin_approval: true } });
+  await req(env, 'PATCH', `/api/admin/instructors/${inst.id}`, {
+    token: admin.token, body: { certificate_approval_mode: 'never' },
+  });
+  const instant = await req(env, 'POST', '/api/certificates', {
+    token: inst.token,
+    body: { new_student: { name: 'D', email: 'd1@example.com' }, certificate_type_id: cpr },
+  });
+  assert.equal(instant.json.item.status, 'active');
+
+  // Admin's own certificates never need approval.
+  const adminCert = await req(env, 'POST', '/api/certificates', {
+    token: admin.token,
+    body: { new_student: { name: 'E', email: 'e1@example.com' }, certificate_type_id: cpr },
+  });
+  assert.equal(adminCert.json.item.status, 'active');
+});
+
+test('separate login + one-row header + design/approvals screens (markup)', () => {
+  const appJs = readFileSync(new URL('../docs/app.js', import.meta.url), 'utf8');
+  for (const marker of [
+    'viewInstructorLogin', 'viewStudentLogin', 'login_type = "instructor"',
+    'login_type = "student"', 'student-magic-link-request',
+    'btn-instructor-login', 'aria-label="Instructor login"',
+    'btn-my-certs', 'label-short',
+    'viewAdminCertificateDesign', 'viewAdminCertificateApprovals',
+    'viewMyInstructorCertificate', 'instructorCertificateHtml',
+    'Certificate approvals', 'Certificate design',
+    'Gmail not connected yet', 'Send test email',
+    'data-approval-badge', 'Renew cert (1 year)',
+  ]) {
+    assert.ok(appJs.includes(marker), `missing marker: ${marker}`);
+  }
+  const classesHtml = readFileSync(
+    new URL('../docs/classes.html', import.meta.url), 'utf8');
+  assert.ok(classesHtml.includes('index.html#/student-login'));
+  assert.ok(classesHtml.includes('index.html#/instructor-login'));
+  assert.ok(classesHtml.includes('btn-instructor-login'));
+  const css = readFileSync(new URL('../docs/styles.css', import.meta.url), 'utf8');
+  assert.ok(css.includes('.site-header .bar { flex-wrap: nowrap; }'),
+    'public header is one row');
+  assert.ok(css.includes('.btn-instructor-login .login-icon'),
+    'mobile icon login');
+  const codeGs = readFileSync(
+    new URL('../google-apps-script/Code.gs', import.meta.url), 'utf8');
+  for (const marker of ['GmailApp.sendEmail', 'EMAIL_SECRET', 'setupSheet',
+    'senderName', 'htmlBody', 'logRow_']) {
+    assert.ok(codeGs.includes(marker), `Code.gs missing ${marker}`);
+  }
+});

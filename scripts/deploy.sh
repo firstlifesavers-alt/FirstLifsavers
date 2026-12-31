@@ -10,6 +10,9 @@
 #   CLOUDFLARE_API_TOKEN   Cloudflare API token (Workers + D1 edit)
 #   CLOUDFLARE_ACCOUNT_ID  Cloudflare account ID
 #   SETUP_CODE             one-time code for creating the first admin
+# Optional environment (Gmail email sender, see google-apps-script/):
+#   GMAIL_SCRIPT_URL       Apps Script web app URL
+#   GMAIL_SCRIPT_SECRET    shared secret matching the script property
 #
 # Everything here runs on free tiers: GitHub Actions + GitHub Pages,
 # Cloudflare Workers free plan and D1 free tier. No R2, no paid plan:
@@ -57,6 +60,17 @@ wrangler d1 execute "$DB_NAME" --remote --file=schema.sql --yes
 
 echo "==> Setting SETUP_CODE secret"
 printf '%s' "$SETUP_CODE" | wrangler secret put SETUP_CODE
+
+# Gmail email sender (Google Sheet Apps Script). Optional: when the
+# GMAIL_SCRIPT_URL / GMAIL_SCRIPT_SECRET repository secrets are not set
+# yet, emails simply stay queued in the outbox and nothing breaks.
+if [ -n "${GMAIL_SCRIPT_URL:-}" ] && [ -n "${GMAIL_SCRIPT_SECRET:-}" ]; then
+  echo "==> Setting Gmail Apps Script secrets"
+  printf '%s' "$GMAIL_SCRIPT_URL" | wrangler secret put GMAIL_SCRIPT_URL
+  printf '%s' "$GMAIL_SCRIPT_SECRET" | wrangler secret put GMAIL_SCRIPT_SECRET
+else
+  echo "==> Gmail not connected yet (no GMAIL_SCRIPT_URL/SECRET); emails will queue"
+fi
 
 echo "==> Deploying Worker"
 DEPLOY_OUT="$(wrangler deploy 2>&1 | tee /dev/stderr)"

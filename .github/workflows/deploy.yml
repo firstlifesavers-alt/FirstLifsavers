@@ -5,6 +5,8 @@ name: Deploy portal
 # live API address. One-time setup: add these repository secrets under
 # Settings -> Secrets and variables -> Actions:
 #   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, SETUP_CODE
+# Optional (Gmail email sender, see google-apps-script/README.md):
+#   GMAIL_SCRIPT_URL, GMAIL_SCRIPT_SECRET
 
 on:
   push:
@@ -13,6 +15,7 @@ on:
       - "worker/**"
       - "docs/**"
       - "scripts/**"
+      - "google-apps-script/**"
       - ".github/workflows/deploy.yml"
   workflow_dispatch:
 
@@ -42,6 +45,8 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           SETUP_CODE: ${{ secrets.SETUP_CODE }}
+          GMAIL_SCRIPT_URL: ${{ secrets.GMAIL_SCRIPT_URL }}
+          GMAIL_SCRIPT_SECRET: ${{ secrets.GMAIL_SCRIPT_SECRET }}
         run: bash scripts/deploy.sh
 
       - name: Commit updated API address if it changed

@@ -6,7 +6,10 @@
 #   wrangler d1 execute firstlifesavers-portal --remote --file=schema.sql
 # Set secrets (never put real secret values in this file):
 #   wrangler secret put SETUP_CODE       # one-time code for first-admin setup
-#   wrangler secret put RESEND_API_KEY   # optional; without it email stays queued
+#   wrangler secret put GMAIL_SCRIPT_URL     # Gmail sender (google-apps-script/)
+#   wrangler secret put GMAIL_SCRIPT_SECRET  # matching EMAIL_SECRET property
+#   wrangler secret put RESEND_API_KEY       # optional fallback sender
+# Without a sender configured, email stays queued in the outbox.
 # Deploy:
 #   wrangler deploy
 
@@ -23,7 +26,7 @@ database_id = "REPLACE_WITH_D1_DATABASE_ID"
 # Comma-separated list of frontend origins allowed by CORS.
 # (localhost on any port is always allowed for development.)
 ALLOWED_ORIGINS = "https://app.firstlifesavers.com,https://firstlifesavers.com,https://www.firstlifesavers.com,https://firstlifesavers-alt.github.io"
-# Sender address for outgoing email (must be a verified Resend domain).
+# Sender address for the optional Resend fallback (Gmail is primary).
 EMAIL_FROM = "First LifeSavers <portal@firstlifesavers.com>"
 # Where admin notifications (e.g. token requests) are sent.
 ADMIN_EMAIL = "admin@firstlifesavers.com"

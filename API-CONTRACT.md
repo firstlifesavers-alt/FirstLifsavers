@@ -131,3 +131,45 @@ Handles are stable, stored in chat_members, derived from name (unique; `all` res
 - GET /api/users/:id/avatar[?v=] -> image bytes or 404. Privacy enforced: private = owner+admin; instructors = + approved instructors; public = + anyone only while public page published and instructor shown there. Chat/directory/admin payloads carry has_avatar/avatar_version only when viewer may see it; public instructors payload carries avatar_url only for public-level pictures. Students have no profile pictures.
 - GET /api/organizations items include implications:[{from_certificate_type_id,from_name,to_certificate_type_id,to_name}]. POST/PATCH admin organizations accept implications:[{from_certificate_type_id,to_certificate_type_id}] (both must be certificates the org can give; from != to). Seeded: Heartsaver type (24mo), AHA includes Heartsaver, rule AHA BLS -> Heartsaver (seed-once; admin can remove). Implied qualifications count in issuance/job gating, appear in summaries/public page as {implied:true,included_with}, and GET /api/my/qualifications returns implied_items. Direct qualification still possible; implied disappears if source rejected/expired or rule removed.
 - POST /api/chat/messages also accepts multipart: body? (caption, may be empty with image), parent_id?, announcement?, image file (jpg/png/webp/gif, <=5MB, magic-byte checked). Message shape gains image:{content_type,size}|null. GET /api/chat/messages/:id/image (chat-eligible only; student 403, anonymous 401) -> bytes; deleting the message deletes the image. Announcements remain admin-only (403 otherwise, toggle hidden for non-admins) and may include an image.
+
+
+## 2026-12-31 additions
+- POST /api/auth/login accepts login_type: "instructor" | "student".
+  Wrong-door credentials -> 403 directing to the other login. No
+  login_type = legacy combined login.
+- POST /api/auth/student-magic-link-request {email} -> always 200;
+  emails a 60-minute single-use sign-in link if a student account exists
+  (max 3/hour/email). POST /api/auth/student-magic-link {token} -> session.
+- POST /api/students queues an invite email (claim link) when the student
+  has no account. POST /api/students/:id/invite resends invite (or a
+  sign-in link if they already have an account). Student shape adds
+  has_account. Certificate emails include the claim/sign-in link.
+- Instructor certificate: GET /api/my/instructor-certificate,
+  GET /api/admin/instructors/:id/instructor-certificate,
+  POST /api/admin/instructors/:id/renew-instructor-certificate
+  (extends 1 year from max(today, current expiry); renewal history kept).
+  Issued automatically on approval/admin-create/setup; existing approved
+  instructors backfilled issued today. Expired instructor certificate
+  blocks certificate issuance and class creation (403) for instructors.
+  Admin list ?status=expiring|expired filters by instructor cert expiry.
+  Public user adds instructor_certificate, certificate_approval_mode,
+  certificate_approval_required. Verify endpoint also resolves
+  instructor certificate serials (FLS-INST-...).
+- Certificate approval: settings key certificates_need_admin_approval
+  (default off) via GET/PATCH /api/admin/settings; per-instructor
+  certificate_approval_mode inherit|always|never via
+  PATCH /api/admin/instructors/:id. Pending certs have
+  status "pending_approval" (not valid/downloadable, token charged at
+  issue). GET /api/admin/certificate-approvals?status=pending|approved|
+  rejected|all; POST /api/admin/certificate-approvals/:id/approve|reject
+  {reason?} (reject refunds token). Cert filter ?filter=pending.
+- Email: Gmail Apps Script primary (GMAIL_SCRIPT_URL +
+  GMAIL_SCRIPT_SECRET secrets; payload secret, senderName, to, cc, bcc,
+  subject, htmlBody, textBody, replyTo), Resend fallback, else queued.
+  GET /api/admin/emails adds email:{gmail_configured, resend_configured,
+  sender_name, counts}. POST /api/admin/emails/test {to?} sends/queues a
+  test email. See google-apps-script/README.md.
+- Notifications: GET /api/notifications, POST /api/notifications/read,
+  GET /api/notifications/unread-count (adds pending_certificate_approvals
+  for admin). Dashboard counts add pending_certificate_approvals,
+  instructor_certificates_expiring, instructor_certificates_expired.

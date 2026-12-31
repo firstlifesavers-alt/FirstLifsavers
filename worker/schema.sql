@@ -467,3 +467,112 @@ CREATE TABLE IF NOT EXISTS chat_attachment_files (
   data TEXT NOT NULL,
   PRIMARY KEY (attachment_id, chunk_index)
 );
+
+-- =====================================================================
+-- 2026-12-31 build: instructor certificates (1-year teaching validity),
+-- certificate issuance approval, Gmail-via-Apps-Script email details,
+-- student magic sign-in links, in-app notifications.
+-- All new state lives in side tables so schema re-applies stay
+-- idempotent (SQLite has no ADD COLUMN IF NOT EXISTS, and the
+-- certificates.status CHECK cannot be widened in place).
+-- =====================================================================
+
+-- Every approved instructor (admin included) holds a First LifeSavers
+-- Instructor Certificate. They may teach/issue until expiry_date
+-- (1 year); an admin renews it. Serial is private (not on public page).
+CREATE TABLE IF NOT EXISTS instructor_certificates (
+  user_id INTEGER PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+  serial TEXT NOT NULL,
+  issued_date TEXT NOT NULL,
+  expiry_date TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_instructor_certificates_serial
+  ON instructor_certificates (serial);
+CREATE INDEX IF NOT EXISTS idx_instructor_certificates_expiry
+  ON instructor_certificates (expiry_date);
+
+CREATE TABLE IF NOT EXISTS instructor_certificate_renewals (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  renewed_by INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  previous_expiry_date TEXT,
+  new_expiry_date TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_instructor_cert_renewals_user
+  ON instructor_certificate_renewals (user_id, created_at);
+
+-- Certificate issuance approval. A row exists only for certificates
+-- that needed approval: state pending -> approved | rejected.
+-- Pending/rejected certificates are not valid and cannot be downloaded.
+CREATE TABLE IF NOT EXISTS certificate_approvals (
+  certificate_id INTEGER PRIMARY KEY
+    REFERENCES certificates (id) ON DELETE CASCADE,
+  state TEXT NOT NULL DEFAULT 'pending'
+    CHECK (state IN ('pending', 'approved', 'rejected')),
+  requested_by INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  decided_by INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  decision_reason TEXT,
+  created_at TEXT NOT NULL,
+  decided_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_certificate_approvals_state
+  ON certificate_approvals (state, created_at);
+
+-- Per-instructor override of the global approval setting:
+-- 'inherit' (use global), 'always' (needs approval), 'never'.
+CREATE TABLE IF NOT EXISTS certificate_approval_settings (
+  user_id INTEGER PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+  mode TEXT NOT NULL DEFAULT 'inherit'
+    CHECK (mode IN ('inherit', 'always', 'never')),
+  updated_at TEXT NOT NULL
+);
+
+-- Global: certificates issued by instructors need admin approval.
+-- Default OFF so existing behavior is unchanged until admin turns it on.
+INSERT OR IGNORE INTO settings (key, value)
+VALUES ('certificates_need_admin_approval', '0');
+
+-- Extra email fields for the Gmail Apps Script sender (sender name,
+-- HTML body, reply-to, cc/bcc). email_outbox keeps to/subject/text.
+CREATE TABLE IF NOT EXISTS email_details (
+  email_id INTEGER PRIMARY KEY
+    REFERENCES email_outbox (id) ON DELETE CASCADE,
+  sender_name TEXT,
+  html_body TEXT,
+  reply_to TEXT,
+  cc TEXT,
+  bcc TEXT
+);
+
+-- Student magic sign-in links ("email me a sign-in link").
+-- Short-lived, single-use, hashed at rest like claim tokens.
+CREATE TABLE IF NOT EXISTS student_login_tokens (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  email TEXT NOT NULL COLLATE NOCASE,
+  user_id INTEGER REFERENCES users (id) ON DELETE CASCADE,
+  token_hash TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  used_at TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_student_login_tokens_hash
+  ON student_login_tokens (token_hash);
+CREATE INDEX IF NOT EXISTS idx_student_login_tokens_email
+  ON student_login_tokens (email COLLATE NOCASE, created_at);
+
+-- In-app notifications (certificate approvals, renewals, ...).
+CREATE TABLE IF NOT EXISTS user_notifications (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  type TEXT NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT,
+  link TEXT,
+  read_at TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_user_notifications_user
+  ON user_notifications (user_id, read_at, created_at);

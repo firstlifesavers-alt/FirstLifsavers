@@ -66,13 +66,34 @@ The portal lives in its own folder and talks to its own backend.
   ("qualifying for X also qualifies for Y") — seeded: AHA BLS → Heartsaver,
   so a BLS-qualified AHA instructor can issue Heartsaver certificates and
   shows "Heartsaver (included with BLS)" with no separate qualification.
-- **Email:** certificate issued, instructor approved, class join, job assigned,
-  student claim link, token requests — all queued in an email outbox and sent
-  via Resend when configured. Without email configured, everything still works
-  and emails wait in the outbox (admin can view/process them).
-- **Certificate design:** professional printable certificate (landscape, logo,
-  seal, serial number, signature line). Preview it in
-  `docs/certificate-sample.html` — open it in a browser, no login needed.
+- **Instructor certificate (1 year):** every approved instructor (admin too)
+  gets a First LifeSavers Instructor Certificate listing what they can teach
+  by organization. They may teach/issue for one year; after expiry issuing
+  and class creation are blocked until an admin renews (Admin → Instructors
+  & tokens → Renew cert; early renewal extends from the current expiry).
+  Instructors view/download theirs under "My instructor certificate".
+- **Two separate logins:** Instructor login (`#/instructor-login`) and
+  student "See my certificates" (`#/student-login`); the old `#/login`
+  redirects. Students get accounts by email invite (claim link to set a
+  password) when added or issued a certificate, can resend invites, and can
+  request an emailed sign-in link. Public headers are one row: logo left,
+  "My certificates" + instructor-login icon on mobile.
+- **Certificate approval (optional):** Admin can require approval for
+  instructor-issued certificates, globally and/or per instructor
+  (inherit/always/never). Pending certificates are not valid or
+  downloadable; approving activates + emails the student, rejecting
+  refunds the token. Default: off. Admin → Certificate approvals.
+- **Email via Gmail:** certificate issued/approved, instructor approved,
+  instructor certificate issued/renewed/expiring, student invite/sign-in
+  link, class join, job assigned, token requests — queued in an outbox and
+  sent by Gmail through a Google Sheet + Apps Script that logs every send
+  (see `google-apps-script/README.md`). Sender name "First LifeSavers".
+  Until Gmail is connected, emails stay queued safely (Admin → Email
+  outbox shows status, counts, and a test-email button). Resend remains an
+  optional fallback. Exact email wording is still placeholder.
+- **Certificate design:** professional printable certificates (landscape,
+  logo, seal, serial, signature line) for students and instructors.
+  Admin sees both previews under Admin → Certificate design.
 
 ## How it's built (architecture)
 
@@ -83,7 +104,7 @@ GitHub Pages (this repo, docs/ folder)               Cloudflare (free tier is fi
 │  index.html   portal app (all logins)   │ ───────► │  API, auth, permissions      │
 │  classes.html public classes page       │          │ D1 database  (all records)   │
 │  config.js    API address (one line)    │          │ proof uploads stored in D1    │
-└─────────────────────────────────────────┘          │ Resend       (email, optional)│
+└─────────────────────────────────────────┘          │ Gmail Apps Script (email)     │
                                                       └──────────────────────────────┘
 ```
 
@@ -177,18 +198,16 @@ This repository (`firstlifesavers-alt/FirstLifsavers`) holds the portal:
 3. That's it — this one account is admin **and** instructor. The setup page
    stops working after the first admin exists.
 
-### Email setup (when you're ready)
+### Email setup — Gmail via Google Sheet (when you're ready)
 
-Email uses Resend (resend.com, free tier available):
-1. Create a Resend account, add and verify your domain `firstlifesavers.com`
-   (it gives you DNS records to add in Cloudflare).
-2. Create an API key, then:
-   ```bash
-   wrangler secret put RESEND_API_KEY
-   ```
-3. Make sure `EMAIL_FROM` in `wrangler.toml` uses your verified domain, then
-   `wrangler deploy` again. Queued emails can be sent from Admin → Email →
-   Process. Exact email wording will be finalized in the next build.
+Follow **`google-apps-script/README.md`**: create the "First LifeSavers
+Email Log" sheet, paste `Code.gs`, run `setupSheet`, set the
+`EMAIL_SECRET` script property, deploy the web app, then add the
+`GMAIL_SCRIPT_URL` + `GMAIL_SCRIPT_SECRET` repository secrets in GitHub
+and redeploy. Admin → Email outbox then shows "Gmail connected" and a
+test-email button; every send is logged in the sheet. Gmail quota is
+about 500 recipients/day (free) or 1,500–2,000/day (Workspace).
+Exact email wording will be finalized in the next build.
 
 ## Day-to-day use
 

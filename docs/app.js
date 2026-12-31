@@ -106,7 +106,11 @@ async function api(path, opts) {
   if (!res.ok) {
     if (res.status === 401 && opts.auth !== false) {
       clearSession();
-      if (!location.hash.startsWith("#/login")) location.hash = "#/login";
+      if (!location.hash.startsWith("#/instructor-login") &&
+          !location.hash.startsWith("#/student-login")) {
+        location.hash = state.user && state.user.role === "student"
+          ? "#/student-login" : "#/instructor-login";
+      }
     }
     throw new ApiError(data.error || ("Request failed (" + res.status + ")."), res.status);
   }
@@ -187,6 +191,10 @@ function daysUntil(dateOnly) {
 /** Certificate expiry badge: Active green / Expiring soon amber /
     Expired red / Revoked gray. */
 function certBadge(cert) {
+  if (cert.status === "pending_approval") {
+    return '<span class="badge amber">Pending approval</span>';
+  }
+  if (cert.status === "rejected") return '<span class="badge red">Rejected</span>';
   if (cert.status === "revoked") return '<span class="badge gray">Revoked</span>';
   const days = daysUntil(cert.expiry_date);
   if (cert.status === "expired" || (days !== null && days < 0)) {
@@ -202,7 +210,8 @@ function certBadge(cert) {
 const STATUS_BADGES = {
   active: "green", approved: "green", confirmed: "green", open: "green",
   scheduled: "green", sent: "green", valid: "green",
-  pending: "amber", waitlisted: "amber", queued: "amber",
+  pending: "amber", pending_approval: "amber",
+  waitlisted: "amber", queued: "amber",
   suspended: "red", rejected: "red", expired: "red", cancelled: "red",
   failed: "red", revoked: "gray", completed: "gray", filled: "gray",
   closed: "gray",
@@ -229,7 +238,8 @@ const QUALIFICATIONS_HELP =
 function statusBadge(status) {
   if (!status) return "";
   const cls = STATUS_BADGES[status] || "gray";
-  const label = status.charAt(0).toUpperCase() + status.slice(1);
+  const raw = status.replace(/_/g, " ");
+  const label = raw.charAt(0).toUpperCase() + raw.slice(1);
   return '<span class="badge ' + cls + '">' + esc(label) + "</span>";
 }
 
@@ -612,8 +622,11 @@ function navItemsFor(user) {
       { href: "#/students", label: "My students", icon: "users", group: "Instructor" },
       { href: "#/certificates", label: "My certificates", icon: "cert", group: "Instructor" },
       { href: "#/my/qualifications", label: "My qualifications", icon: "badge", group: "Instructor" },
+      { href: "#/my/instructor-certificate", label: "My instructor certificate", icon: "award", group: "Instructor" },
       { href: "#/directory", label: "Directory", icon: "book", group: "Instructor" },
       { href: "#/admin/instructors", label: "Instructors & tokens", icon: "users", group: "Admin" },
+      { href: "#/admin/certificate-approvals", label: "Certificate approvals", icon: "cert", group: "Admin", approvalBadge: true },
+      { href: "#/admin/certificate-design", label: "Certificate design", icon: "award", group: "Admin" },
       { href: "#/admin/qualifications", label: "Qualification approvals", icon: "badge", group: "Admin" },
       { href: "#/admin/certificate-types", label: "Certificate types", icon: "sliders", group: "Admin" },
       { href: "#/admin/organizations", label: "Organizations", icon: "book", group: "Admin" },
@@ -631,6 +644,7 @@ function navItemsFor(user) {
       { href: "#/students", label: "My students", icon: "users", group: "Instructor" },
       { href: "#/certificates", label: "Certificates", icon: "cert", group: "Instructor" },
       { href: "#/my/qualifications", label: "Qualifications", icon: "badge", group: "Instructor" },
+      { href: "#/my/instructor-certificate", label: "My instructor certificate", icon: "award", group: "Instructor" },
       { href: "#/jobs", label: "Jobs", icon: "briefcase", group: "Instructor" },
       { href: "#/directory", label: "Directory", icon: "book", group: "Instructor" },
       { href: "#/tokens", label: "Tokens", icon: "coin", group: "Account" },
@@ -675,6 +689,8 @@ function groupedNavHtml(user, currentPath, linkClass) {
           icon(item.icon) + "<span>" + esc(item.label) + "</span>" +
           (item.badge
             ? '<span class="nav-badge" data-chat-badge hidden></span>' : "") +
+          (item.approvalBadge
+            ? '<span class="nav-badge" data-approval-badge hidden></span>' : "") +
           "</a>";
       }).join("") + "</div>";
   }).join("");
@@ -698,24 +714,40 @@ function userCardHtml(user) {
     icon("logout") + "</button></div>";
 }
 
-const AUTH_PATHS = ["/login", "/signup-instructor", "/claim", "/setup"];
+const AUTH_PATHS = ["/login", "/instructor-login", "/student-login",
+  "/signup-instructor", "/claim", "/setup"];
+/* Public header actions: ONE row always. "See my certificates" stays a
+   compact text button; instructor login is full text on desktop and a
+   red person-icon button on mobile so everything fits one row. */
+function publicHeaderActionsHtml(currentPath) {
+  const showStudent = currentPath !== "/student-login";
+  const showInstructor = currentPath !== "/instructor-login";
+  return '<nav class="header-actions" aria-label="Portal">' +
+    (showStudent
+      ? '<a class="btn btn-header-ghost btn-my-certs" href="#/student-login" ' +
+        'aria-label="See my certificates">' +
+        '<span class="label-full">See my certificates</span>' +
+        '<span class="label-short">My certificates</span></a>'
+      : "") +
+    (showInstructor
+      ? '<a class="btn btn-login btn-instructor-login" href="#/instructor-login" ' +
+        'aria-label="Instructor login" title="Instructor login">' +
+        icon("user", "login-icon") +
+        '<span class="label-full">Instructor login</span></a>'
+      : "") +
+    "</nav>";
+}
 
 function renderShell(currentPath) {
   const user = state.user;
   const app = document.getElementById("app");
 
   if (!user) {
-    // Public shell: one clear Log in button — and none at all on the
-    // login/signup/claim/setup pages themselves (no duplicate buttons).
-    const onAuthPage = AUTH_PATHS.includes(currentPath);
+    // Public shell: logo left, separate-login buttons right, ONE row.
     app.innerHTML =
       '<header class="site-header public-header no-print"><div class="bar">' +
         brandHtml("#/dashboard") +
-        '<nav class="header-actions" aria-label="Portal">' +
-          '<a class="btn btn-header-ghost" href="classes.html">Classes</a>' +
-          (onAuthPage ? "" :
-            '<a class="btn btn-login" href="#/login">Log in</a>') +
-        "</nav>" +
+        publicHeaderActionsHtml(currentPath) +
       "</div></header>" +
       '<main class="page" id="view"></main>' +
       '<footer class="site-footer no-print">First LifeSavers — CPR / AED / First Aid / BLS training.</footer>';
@@ -794,8 +826,9 @@ function renderShell(currentPath) {
     btn.addEventListener("click", async function () {
       try { await api("/api/auth/logout", { method: "POST", body: {} }); }
       catch (e) { /* session may already be gone; log out locally anyway */ }
+      const wasStudent = state.user && state.user.role === "student";
       clearSession();
-      location.hash = "#/login";
+      location.hash = wasStudent ? "#/student-login" : "#/instructor-login";
       route();
     });
   });
@@ -825,6 +858,7 @@ function renderShell(currentPath) {
   });
   setChatBadge(state.chatUnread || 0);
   refreshChatBadge();
+  refreshApprovalBadge();
   hydrateAvatars(app);
 }
 
@@ -843,6 +877,28 @@ function avatarPromptHtml() {
   return '<div class="alert info">Add a profile picture so other instructors ' +
     'recognize you in chat. <a href="#/account">Upload it in Account</a> — ' +
     "you choose who can see it (private, instructors only, or public).</div>";
+}
+function instructorCertBannerHtml() {
+  const u = state.user;
+  if (!u || u.role === "student" || !u.instructor_certificate) return "";
+  const cert = u.instructor_certificate;
+  const days = daysUntil(cert.expiry_date);
+  if (cert.expired || (days !== null && days < 0)) {
+    return '<div class="alert error">Your First LifeSavers instructor ' +
+      "certificate expired on " + esc(fmtDate(cert.expiry_date)) +
+      (u.role === "admin"
+        ? ". Renew it in Admin → Instructors & tokens."
+        : " — ask an admin to renew it. Until then you can't teach " +
+          "or issue certificates.") +
+      ' <a href="#/my/instructor-certificate">View certificate</a></div>';
+  }
+  if (days !== null && days <= 30) {
+    return '<div class="alert info">Your instructor certificate expires ' +
+      "on " + esc(fmtDate(cert.expiry_date)) + " (" + esc(days) +
+      ' days). Ask an admin to renew it. ' +
+      '<a href="#/my/instructor-certificate">View certificate</a></div>';
+  }
+  return "";
 }
 function quickActionsHtml(actions) {
   return '<nav class="quick-actions" aria-label="Quick actions">' +
@@ -888,6 +944,8 @@ function setError(err) {
 
 const ROUTES = [
   { pattern: /^\/login$/, handler: viewLogin, roles: null },
+  { pattern: /^\/instructor-login$/, handler: viewInstructorLogin, roles: null },
+  { pattern: /^\/student-login$/, handler: viewStudentLogin, roles: null },
   { pattern: /^\/signup-instructor$/, handler: viewSignupInstructor, roles: null },
   { pattern: /^\/claim$/, handler: viewClaim, roles: null },
   { pattern: /^\/setup$/, handler: viewSetup, roles: null },
@@ -902,6 +960,10 @@ const ROUTES = [
   { pattern: /^\/admin\/organizations$/, handler: viewAdminOrganizations, roles: ["admin"] },
   { pattern: /^\/admin\/certificate-types$/, handler: viewAdminCertTypes, roles: ["admin"] },
   { pattern: /^\/admin\/emails$/, handler: viewAdminEmails, roles: ["admin"] },
+  { pattern: /^\/admin\/certificate-approvals$/, handler: viewAdminCertificateApprovals, roles: ["admin"] },
+  { pattern: /^\/admin\/certificate-design$/, handler: viewAdminCertificateDesign, roles: ["admin"] },
+  { pattern: /^\/admin\/instructors\/([^/]+)\/instructor-certificate$/, handler: viewAdminInstructorCertificate, roles: ["admin"] },
+  { pattern: /^\/my\/instructor-certificate$/, handler: viewMyInstructorCertificate, roles: ["instructor", "admin"] },
   // Instructor (+ admin where the API allows)
   { pattern: /^\/my\/qualifications$/, handler: viewMyQualifications, roles: ["instructor", "admin"] },
   { pattern: /^\/tokens$/, handler: viewTokens, roles: ["instructor"] },
@@ -956,13 +1018,20 @@ async function route() {
       '<p style="text-align:center"><a class="btn" href="#/dashboard">Go to dashboard</a></p>');
     return;
   }
+  // Old combined login redirects to the separate logins.
+  if (path === "/login" && !state.user) {
+    location.hash = parsed.query.get("as") === "student"
+      ? "#/student-login" : "#/instructor-login";
+    return;
+  }
   // Logged-in users don't need the auth screens.
-  if (state.user && ["/login", "/signup-instructor", "/setup"].includes(path)) {
+  if (state.user && ["/login", "/instructor-login", "/student-login",
+      "/signup-instructor", "/setup"].includes(path)) {
     location.hash = "#/dashboard";
     return;
   }
   if (match.roles !== null && !state.user) {
-    location.hash = "#/login";
+    location.hash = "#/instructor-login";
     return;
   }
   if (Array.isArray(match.roles) && !match.roles.includes(state.user.role)) {
@@ -990,58 +1059,115 @@ function authCard(title, innerHtml) {
 }
 
 function viewLogin(params, query) {
-  // Students arrive here via the "See my certificates" entry
-  // (classes.html links use #/login?as=student).
-  const asStudent = query && query.get("as") === "student";
-  const studentBox =
-    '<section class="student-box">' +
-      "<h2>Students — see my certificates</h2>" +
-      '<p class="muted">Got a certificate from First LifeSavers? View, download ' +
-      "and print it here. First time? We'll email you a link to set your password.</p>" +
-      '<a class="btn secondary block btn-large" href="#/claim">See my certificates</a>' +
-    "</section>";
-  setView(
-    '<div class="auth-shell">' +
-      '<section class="auth-intro">' +
-        '<img class="auth-mark" src="assets/favicon.svg" alt="" width="64" height="64">' +
-        "<h1>Welcome to the<br>First LifeSavers Portal</h1>" +
-        "<p>Certificates, classes, students and renewals — in one place.</p>" +
-        '<ul class="auth-points">' +
-          "<li>" + icon("award") + "<span>Issue and renew certificates</span></li>" +
-          "<li>" + icon("calendar") + "<span>Open classes and take sign-ups</span></li>" +
-          "<li>" + icon("clock") + "<span>See expirations before they lapse</span></li>" +
-        "</ul>" +
-      "</section>" +
-      '<div class="auth-main">' +
-        '<div class="card auth-card"><h1>' +
-          (asStudent ? "Student log in" : "Log in") + "</h1>" +
-          '<p class="muted">' + (asStudent
-            ? "Log in with the email and password you set up."
-            : "Instructors, admin and students — use your portal email and password.") +
-          "</p>" +
-          '<form id="login-form" novalidate><div class="alert" role="alert"></div>' +
-          fieldHtml("Email", inputHtml("email", "email", "", ' required autocomplete="email" inputmode="email"')) +
-          fieldHtml("Password", inputHtml("password", "password", "", ' required autocomplete="current-password"')) +
-          '<button type="submit" class="btn block btn-large">Log in</button></form>' +
-          '<div class="auth-links">' +
-            '<p class="small">New instructor? <a href="#/signup-instructor">Apply for an instructor account</a></p>' +
-            '<p class="small">Just looking for a class? <a href="classes.html">See upcoming classes</a></p>' +
-          "</div>" +
-        "</div>" +
-        studentBox +
-      "</div>" +
-    "</div>");
+  // Legacy route: route() redirects #/login to the separate logins.
+  location.hash = query && query.get("as") === "student"
+    ? "#/student-login" : "#/instructor-login";
+}
+
+function authShellHtml(title, subtitle, cardHtml, points) {
+  return '<div class="auth-shell">' +
+    '<section class="auth-intro">' +
+      '<img class="auth-mark" src="assets/favicon.svg" alt="" width="64" height="64">' +
+      "<h1>" + title + "</h1><p>" + subtitle + "</p>" +
+      '<ul class="auth-points">' + points.map(function (pt) {
+        return "<li>" + icon(pt[0]) + "<span>" + esc(pt[1]) + "</span></li>";
+      }).join("") + "</ul>" +
+    "</section>" +
+    '<div class="auth-main">' + cardHtml + "</div></div>";
+}
+
+function viewInstructorLogin() {
+  setView(authShellHtml(
+    "Instructor login",
+    "For First LifeSavers instructors and admin.",
+    '<div class="card auth-card"><h1>Instructor login</h1>' +
+      '<p class="muted">Log in with your instructor email and password.</p>' +
+      '<form id="login-form" novalidate><div class="alert" role="alert"></div>' +
+      fieldHtml("Email", inputHtml("email", "email", "", ' required autocomplete="email" inputmode="email"')) +
+      fieldHtml("Password", inputHtml("password", "password", "", ' required autocomplete="current-password"')) +
+      '<button type="submit" class="btn block btn-large">Log in as instructor</button></form>' +
+      '<div class="auth-links">' +
+        '<p class="small">New instructor? <a href="#/signup-instructor">Apply for an instructor account</a></p>' +
+        '<p class="small">Student? <a href="#/student-login">See my certificates</a></p>' +
+        '<p class="small">Just looking for a class? <a href="classes.html">See upcoming classes</a></p>' +
+      "</div></div>",
+    [["award", "Issue and renew certificates"],
+     ["calendar", "Open classes and take sign-ups"],
+     ["clock", "See expirations before they lapse"]]));
   bindForm(document.getElementById("login-form"), async function (form) {
     const data = collect(form);
+    data.login_type = "instructor";
     const res = await api("/api/auth/login", { method: "POST", body: data, auth: false });
     saveSession(res.token, res.user);
-    // Students land straight on their certificates; staff on the dashboard.
-    flash(res.user.role === "student"
-      ? "Here are your certificates, " + res.user.name + "."
-      : "Welcome back, " + res.user.name + ".");
+    flash("Welcome back, " + res.user.name + ".");
     location.hash = "#/dashboard";
     route();
   });
+}
+
+function viewStudentLogin(params, query) {
+  const magicToken = query.get("token") || "";
+  setView(authShellHtml(
+    "See my certificates",
+    "For students: view, download and print your First LifeSavers certificates.",
+    '<div class="card auth-card"><h1>See my certificates</h1>' +
+      '<p class="muted">Log in with the email your certificate was issued to.</p>' +
+      '<div class="alert" role="alert" id="magic-alert" hidden></div>' +
+      '<form id="student-login-form" novalidate><div class="alert" role="alert"></div>' +
+      fieldHtml("Email", inputHtml("email", "email", "", ' required autocomplete="email" inputmode="email"')) +
+      fieldHtml("Password", inputHtml("password", "password", "", ' required autocomplete="current-password"')) +
+      '<button type="submit" class="btn block btn-large">See my certificates</button></form>' +
+      '<div class="auth-links">' +
+        "<p class=\"small\">First time here? Your instructor emails you an " +
+        'invite link to set a password. <a href="#/claim">Request a claim link</a></p>' +
+      "</div>" +
+      '<form id="magic-form" novalidate style="margin-top:1rem">' +
+        '<div class="alert" role="alert"></div>' +
+        fieldHtml("No password handy? Email me a sign-in link",
+          inputHtml("email", "email", "", ' required autocomplete="email" inputmode="email"')) +
+        '<button type="submit" class="btn secondary block">Email me a sign-in link</button>' +
+      "</form>" +
+      '<div class="auth-links">' +
+        '<p class="small">Instructor? <a href="#/instructor-login">Instructor login</a></p>' +
+        '<p class="small">Looking for a class? <a href="classes.html">See upcoming classes</a></p>' +
+      "</div></div>",
+    [["award", "Your certificates and expiry dates"],
+     ["cert", "Download and print anytime"],
+     ["calendar", "Book your next class or renewal"]]));
+  bindForm(document.getElementById("student-login-form"), async function (form) {
+    const data = collect(form);
+    data.login_type = "student";
+    const res = await api("/api/auth/login", { method: "POST", body: data, auth: false });
+    saveSession(res.token, res.user);
+    flash("Here are your certificates, " + res.user.name + ".");
+    location.hash = "#/dashboard";
+    route();
+  });
+  bindForm(document.getElementById("magic-form"), async function (form) {
+    const res = await api("/api/auth/student-magic-link-request",
+      { method: "POST", body: collect(form), auth: false });
+    form.reset();
+    return res.message ||
+      "If a student account exists for that email, a sign-in link is on its way.";
+  });
+  if (magicToken) {
+    const alertBox = document.getElementById("magic-alert");
+    alertBox.hidden = false;
+    alertBox.className = "alert info";
+    alertBox.textContent = "Signing you in…";
+    api("/api/auth/student-magic-link",
+      { method: "POST", body: { token: magicToken }, auth: false })
+      .then(function (res) {
+        saveSession(res.token, res.user);
+        flash("Here are your certificates, " + res.user.name + ".");
+        location.hash = "#/dashboard";
+        route();
+      })
+      .catch(function (err) {
+        alertBox.className = "alert error";
+        alertBox.textContent = err.message;
+      });
+  }
 }
 
 function viewSignupInstructor() {
@@ -1055,7 +1181,7 @@ function viewSignupInstructor() {
     fieldHtml("Gender *", genderSelectHtml("gender", "")) +
     fieldHtml("Password", inputHtml("password", "password", "", ' required autocomplete="new-password"')) +
     '<button type="submit" class="btn block">Submit application</button></form>' +
-    '<p class="small" style="margin-top:1rem">Already approved? <a href="#/login">Log in</a></p>'));
+    '<p class="small" style="margin-top:1rem">Already approved? <a href="#/instructor-login">Instructor login</a></p>'));
   bindForm(document.getElementById("signup-form"), async function (form) {
     const res = await api("/api/auth/signup-instructor",
       { method: "POST", body: collect(form), auth: false });
@@ -1089,11 +1215,11 @@ function viewClaim(params, query) {
   }
   setView(authCard("See my certificates",
     '<p class="muted">Enter the email your certificate was issued to and we\'ll ' +
-    'email you a link to set a password and see/print your certificates.</p>' +
+    'email you a link to set a password and see/download your certificates.</p>' +
     '<form id="claim-request-form" novalidate><div class="alert" role="alert"></div>' +
     fieldHtml("Email", inputHtml("email", "email", "", ' required autocomplete="email"')) +
     '<button type="submit" class="btn block">Email me a claim link</button></form>' +
-    '<p class="small" style="margin-top:1rem">Already claimed? <a href="#/login">Log in</a></p>'));
+    '<p class="small" style="margin-top:1rem">Already have an account? <a href="#/student-login">See my certificates</a></p>'));
   bindForm(document.getElementById("claim-request-form"), async function (form) {
     const res = await api("/api/auth/student-claim-request",
       { method: "POST", body: collect(form), auth: false });
@@ -1114,12 +1240,12 @@ function viewSetup() {
     fieldHtml("Gender", genderSelectHtml("gender", "")) +
     fieldHtml("Password", inputHtml("password", "password", "", ' required autocomplete="new-password"')) +
     '<button type="submit" class="btn block">Create admin account</button></form>' +
-    '<p class="small" style="margin-top:1rem">Already set up? <a href="#/login">Log in</a></p>'));
+    '<p class="small" style="margin-top:1rem">Already set up? <a href="#/instructor-login">Instructor login</a></p>'));
   bindForm(document.getElementById("setup-form"), async function (form) {
     await api("/api/setup/first-admin",
       { method: "POST", body: collect(form), auth: false });
     flash("Admin account created. Log in to continue.");
-    location.hash = "#/login";
+    location.hash = "#/instructor-login";
     route();
   });
 }
@@ -1278,7 +1404,18 @@ function wireProfilePictureCard() {
 function viewAccount() {
   const u = state.user;
   const isInstructorUser = u.role === "instructor" || u.role === "admin";
+  const ic = u.instructor_certificate;
   setView(pageHead(state.user.role === "student" ? "Change password" : "Account") +
+    instructorCertBannerHtml() +
+    (isInstructorUser && ic
+      ? '<section class="card"><h2>My instructor certificate</h2>' +
+        "<p>First LifeSavers Instructor Certificate <strong>" + esc(ic.serial) +
+        "</strong> — valid until <strong>" + esc(fmtDate(ic.expiry_date)) +
+        "</strong>" + (ic.expired ? ' <span class="badge red">Expired</span>' : "") +
+        '. An admin renews it each year.</p>' +
+        '<a class="btn secondary" href="#/my/instructor-certificate">' +
+        "View / download my instructor certificate</a></section>"
+      : "") +
     (isInstructorUser ? profilePictureCardHtml(u) : "") +
     '<div class="grid cols-2">' +
     '<section class="card"><h2>Your details</h2>' +
@@ -1363,8 +1500,17 @@ function certificatesTable(certs, opts) {
   opts = opts || {};
   if (!certs.length) return '<p class="muted">No certificates found.</p>';
   const rows = certs.map(function (c) {
-    const actions = ['<a class="btn small ghost" href="#/certificate/' + esc(c.id) + '">Print</a>'];
-    if (opts.canManage && c.status !== "revoked") {
+    const actions = [];
+    if (c.status === "pending_approval") {
+      actions.push('<span class="muted small">Waiting for admin approval</span>');
+    } else if (c.status === "rejected") {
+      actions.push('<span class="muted small">Not valid' +
+        (c.approval_reason ? ": " + esc(c.approval_reason) : "") + "</span>");
+    } else {
+      actions.push('<a class="btn small ghost" href="#/certificate/' + esc(c.id) + '">Print</a>');
+    }
+    if (opts.canManage && c.status !== "revoked" &&
+        c.status !== "pending_approval" && c.status !== "rejected") {
       actions.push('<button type="button" class="btn small secondary" data-cert-renew="' +
         esc(c.id) + '">Renew</button>');
       actions.push('<button type="button" class="btn small danger-ghost" data-cert-revoke="' +
@@ -1432,14 +1578,52 @@ async function viewDashboard(params, query, seq) {
   return viewStudentDashboard(seq);
 }
 
+/* Unread in-app notifications (approvals, renewals) shown on dashboards. */
+async function notificationsCardHtml() {
+  try {
+    const data = await api("/api/notifications");
+    const unread = (data.items || []).filter(function (n) { return !n.read_at; });
+    if (!unread.length) return "";
+    return '<section class="card notifications-card"><h2>Notifications ' +
+      '<span class="count-pill">' + esc(unread.length) + "</span></h2>" +
+      unread.slice(0, 8).map(function (n) {
+        return '<div class="list-item"><div class="main"><strong>' +
+          esc(n.title) + "</strong>" +
+          (n.body ? "<p>" + esc(n.body) + "</p>" : "") +
+          '<p class="muted small">' + esc(fmtDateTime(n.created_at)) +
+          (n.link ? ' · <a href="' + esc(n.link) + '">Open</a>' : "") +
+          "</p></div></div>";
+      }).join("") +
+      '<button type="button" class="btn small secondary" ' +
+        'id="notifications-read">Mark all read</button></section>';
+  } catch (e) {
+    return "";
+  }
+}
+function wireNotificationsCard() {
+  const btn = document.getElementById("notifications-read");
+  if (!btn) return;
+  btn.addEventListener("click", function () {
+    actAndRefresh(async function () {
+      await api("/api/notifications/read", { method: "POST", body: {} });
+    }, "Notifications marked read.");
+  });
+}
+
 async function viewAdminDashboard(seq) {
   setLoading();
-  const data = await api("/api/admin/dashboard");
+  const results = await Promise.all([
+    api("/api/admin/dashboard"), notificationsCardHtml(),
+  ]);
   if (!stillCurrent(seq)) return;
+  const data = results[0];
+  const notificationsHtml = results[1];
   const c = data.counts || {};
   setView(portalHero("Welcome back, " + state.user.name,
       "Admin and instructor in one account — teach, issue certificates " +
       "(all types, no tokens), and run the portal from here.") +
+    instructorCertBannerHtml() +
+    notificationsHtml +
     avatarPromptHtml() +
     quickActionsHtml([
       { href: "#/issue", label: "Issue certificate", desc: "Create a certificate for a student", icon: "award" },
@@ -1447,12 +1631,17 @@ async function viewAdminDashboard(seq) {
       { href: "#/classes", label: "My classes", desc: "Classes and sign-ups", icon: "calendar" },
       { href: "#/certificates?filter=expiring30", label: "Expiring soon", desc: "Renewals coming due", icon: "clock" },
       { href: "#/admin/qualifications?status=pending", label: "Approvals", desc: "Instructor qualification proofs", icon: "badge" },
+      { href: "#/admin/certificate-approvals", label: "Certificate approvals", desc: "Certificates waiting for your approval", icon: "cert" },
+      { href: "#/admin/certificate-design", label: "Certificate design", desc: "Preview student + instructor certificates", icon: "award" },
       { href: "#/jobs", label: "Jobs", desc: "Classes that need an instructor", icon: "briefcase" },
       { href: "#/chat", label: "Instructor chat", desc: "Chat, mentions and announcements", icon: "chat" },
     ]) +
     '<div class="grid stats">' +
       statCard("Pending instructors", c.pending_instructors, "#/admin/instructors?status=pending", true) +
       statCard("Pending qualifications", c.pending_qualifications, "#/admin/qualifications?status=pending", true) +
+      statCard("Certificates pending approval", c.pending_certificate_approvals, "#/admin/certificate-approvals", true) +
+      statCard("Instructor certs expiring (30d)", c.instructor_certificates_expiring, "#/admin/instructors?status=expiring", true) +
+      statCard("Instructor certs expired", c.instructor_certificates_expired, "#/admin/instructors?status=expired", true) +
       statCard("Instructors", c.instructors, "#/admin/instructors") +
       statCard("Students", c.students, "#/students") +
       statCard("Certificates", c.certificates, "#/certificates") +
@@ -1462,6 +1651,7 @@ async function viewAdminDashboard(seq) {
       statCard("Upcoming classes", c.upcoming_classes, "#/classes") +
       statCard("Queued emails", c.queued_emails, "#/admin/emails?status=queued", true) +
     "</div>");
+  wireNotificationsCard();
 }
 
 async function viewInstructorDashboard(seq) {
@@ -1470,6 +1660,7 @@ async function viewInstructorDashboard(seq) {
     api("/api/my/tokens"),
     api("/api/certificates?filter=expiring30"),
     api("/api/my/qualifications"),
+    notificationsCardHtml(),
   ]);
   if (!stillCurrent(seq)) return;
   const tokens = results[0];
@@ -1482,6 +1673,8 @@ async function viewInstructorDashboard(seq) {
   setView(portalHero("Welcome back, " + state.user.name,
       "Your teaching portal — issue certificates, manage students and " +
       "classes, and stay ahead of expirations.") +
+    instructorCertBannerHtml() +
+    (results[3] || "") +
     avatarPromptHtml() +
     quickActionsHtml([
       { href: "#/issue", label: "Issue certificate", desc: "Create a certificate for a student", icon: "award" },
@@ -1489,6 +1682,7 @@ async function viewInstructorDashboard(seq) {
       { href: "#/classes", label: "My classes", desc: "Classes and sign-ups", icon: "calendar" },
       { href: "#/certificates?filter=expiring30", label: "Expiring soon", desc: "Renewals coming due", icon: "clock" },
       { href: "#/chat", label: "Instructor chat", desc: "Chat, mentions and announcements", icon: "chat" },
+      { href: "#/my/instructor-certificate", label: "My instructor certificate", desc: "View, download, renewal date", icon: "award" },
     ]) +
     '<div class="grid stats">' +
       statCard(tokens.mode === "tokens" ? "Token balance" : "Certificate mode",
@@ -1509,6 +1703,7 @@ async function viewInstructorDashboard(seq) {
         "with proof for admin approval.</div>"
       : ""));
   wireCertActions(document.getElementById("view"));
+  wireNotificationsCard();
 }
 
 async function viewStudentDashboard(seq) {
@@ -1541,10 +1736,13 @@ async function viewAdminInstructors(params, query, seq) {
   const instructors = results[0].items || [];
   const settings = results[1] || {};
 
-  const tabs = ["", "pending", "active", "suspended", "rejected"].map(function (s) {
+  const tabs = ["", "pending", "active", "expiring", "expired",
+    "suspended", "rejected"].map(function (s) {
     return {
       href: "#/admin/instructors" + (s ? "?status=" + s : ""),
-      label: s ? s.charAt(0).toUpperCase() + s.slice(1) : "All",
+      label: s === "expiring" ? "Cert expiring"
+        : s === "expired" ? "Cert expired"
+        : s ? s.charAt(0).toUpperCase() + s.slice(1) : "All",
       active: status === s,
     };
   });
@@ -1578,6 +1776,13 @@ async function viewAdminInstructors(params, query, seq) {
     }
     actions.push('<button type="button" class="btn small ghost" data-ins-tokens="' + esc(ins.id) +
       '" data-ins-name="' + esc(ins.name) + '">Grant tokens</button>');
+    if (ins.status === "active" && ins.instructor_certificate) {
+      actions.push('<a class="btn small ghost" href="#/admin/instructors/' +
+        esc(ins.id) + '/instructor-certificate">Instructor cert</a>');
+      actions.push('<button type="button" class="btn small secondary" ' +
+        'data-ins-renew-cert="' + esc(ins.id) + '" data-ins-name="' +
+        esc(ins.name) + '">Renew cert (1 year)</button>');
+    }
     if (ins.has_avatar) {
       actions.push('<button type="button" class="btn small danger-ghost" ' +
         'data-ins-remove-pic="' + esc(ins.id) + '" data-ins-name="' +
@@ -1596,6 +1801,14 @@ async function viewAdminInstructors(params, query, seq) {
         (ins.has_avatar
           ? "<br>Picture: " + esc(ins.avatar_privacy || "instructors")
           : "") +
+        (ins.instructor_certificate
+          ? "<br>Instructor cert until " +
+            esc(fmtDate(ins.instructor_certificate.expiry_date)) +
+            (ins.instructor_certificate.expired
+              ? ' <span class="badge red">Expired</span>'
+              : (daysUntil(ins.instructor_certificate.expiry_date) <= 30
+                ? ' <span class="badge amber">Expiring</span>' : ""))
+          : "") +
         "</span></div></div></td>" +
       "<td>" + statusBadge(ins.status) + "</td>" +
       '<td class="small">' + quals + "</td>" +
@@ -1608,6 +1821,16 @@ async function viewAdminInstructors(params, query, seq) {
         "</select>" +
         '<div class="small muted" style="margin-top:.3rem">Balance: <strong>' +
           esc(ins.token_balance == null ? 0 : ins.token_balance) + "</strong></div>" +
+        '<label class="small muted" style="display:block;margin-top:.45rem">' +
+          "Certificate approval</label>" +
+        '<select data-ins-approval="' + esc(ins.id) +
+          '" aria-label="Certificate approval for ' + esc(ins.name) + '">' +
+          optionsHtml([
+            { value: "inherit", label: "Use global setting" },
+            { value: "always", label: "Always needs approval" },
+            { value: "never", label: "Never needs approval" },
+          ], ins.certificate_approval_mode || "inherit") +
+        "</select>" +
       "</td>" +
       "<td>" +
         '<label class="checkbox-row"><input type="checkbox" data-ins-directory="' + esc(ins.id) + '"' +
@@ -1643,7 +1866,17 @@ async function viewAdminInstructors(params, query, seq) {
       "</div>" +
       '<button type="submit" class="btn">Add instructor</button></form>',
       !instructors.length) +
-    '<section class="card"><h2>Directory visibility</h2>' +
+    '<section class="card"><h2>Certificate approval</h2>' +
+      '<label class="checkbox-row"><input type="checkbox" id="global-cert-approval"' +
+        (settings.certificates_need_admin_approval ? " checked" : "") +
+        "> Certificates issued by instructors need admin approval</label>" +
+      '<p class="hint muted small">When on, an instructor-issued certificate ' +
+      "stays <strong>pending</strong> (not valid, not downloadable) until you " +
+      'approve it in <a href="#/admin/certificate-approvals">Certificate ' +
+      "approvals</a>. You can override this per instructor in the list above " +
+      "(always / never). Your own certificates never need approval. " +
+      "Default is off.</p>" +
+      "<h2 style=\"margin-top:1.2rem\">Directory visibility</h2>" +
       '<label class="checkbox-row"><input type="checkbox" id="global-directory"' +
         (settings.instructors_can_see_directory ? " checked" : "") +
         "> Instructors can see the instructor directory (global setting)</label>" +
@@ -1663,6 +1896,40 @@ async function viewAdminInstructors(params, query, seq) {
       "Use “Show on public page” per instructor to hide someone.</p></section>");
   const view = document.getElementById("view");
 
+  document.getElementById("global-cert-approval")
+    .addEventListener("change", function (ev) {
+      actAndRefresh(async function () {
+        await api("/api/admin/settings", {
+          method: "PATCH",
+          body: { certificates_need_admin_approval: ev.target.checked },
+        });
+      }, ev.target.checked
+        ? "Instructor certificates now need your approval."
+        : "Instructor certificates no longer need approval.");
+    });
+  view.querySelectorAll("[data-ins-approval]").forEach(function (select) {
+    select.addEventListener("change", function () {
+      actAndRefresh(async function () {
+        await api("/api/admin/instructors/" +
+          encodeURIComponent(select.dataset.insApproval),
+          { method: "PATCH",
+            body: { certificate_approval_mode: select.value } });
+      }, "Certificate approval setting updated.");
+    });
+  });
+  view.querySelectorAll("[data-ins-renew-cert]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      if (!confirmAction("Renew " + btn.dataset.insName +
+          "'s instructor certificate for one more year?")) return;
+      actAndRefresh(async function () {
+        const res = await api("/api/admin/instructors/" +
+          encodeURIComponent(btn.getAttribute("data-ins-renew-cert")) +
+          "/renew-instructor-certificate", { method: "POST", body: {} });
+        flash(btn.dataset.insName + " renewed until " +
+          fmtDate(res.item.expiry_date) + ".");
+      });
+    });
+  });
   document.getElementById("global-directory").addEventListener("change", function (ev) {
     actAndRefresh(async function () {
       await api("/api/admin/settings", {
@@ -2216,6 +2483,9 @@ async function viewAdminEmails(params, query, seq) {
     (status ? "?status=" + encodeURIComponent(status) : ""));
   if (!stillCurrent(seq)) return;
   const emails = Array.isArray(data) ? data : (data.items || []);
+  const emailInfo = data.email || {};
+  const counts = emailInfo.counts || {};
+  const gmailOn = !!emailInfo.gmail_configured;
 
   const tabs = ["", "queued", "sent", "failed"].map(function (s) {
     return {
@@ -2236,8 +2506,53 @@ async function viewAdminEmails(params, query, seq) {
       "<td>" + esc(e.sent_at ? fmtDateTime(e.sent_at) : "—") + "</td></tr>";
   }).join("");
 
+  const statusCard =
+    '<section class="card"><h2>Gmail sending</h2>' +
+    (gmailOn
+      ? '<div class="alert success">Gmail connected — portal emails are ' +
+        "sent by Gmail through your Google Sheet Apps Script, and every " +
+        "send is logged in the sheet.</div>"
+      : '<div class="alert info"><strong>Gmail not connected yet.</strong> ' +
+        "Emails are queued safely below and will send once Gmail is " +
+        "connected. Sender name will be “First LifeSavers”.</div>") +
+    '<div class="grid stats">' +
+      statCard("Queued", counts.queued || 0) +
+      statCard("Sent", counts.sent || 0) +
+      statCard("Failed", counts.failed || 0, null, (counts.failed || 0) > 0) +
+    "</div>" +
+    '<form id="test-email-form" novalidate><div class="alert" role="alert"></div>' +
+      '<div class="form-grid">' +
+        fieldHtml("Send a test email to",
+          inputHtml("to", "email", state.user.email || "", " required")) +
+      "</div>" +
+      '<div class="btn-row"><button type="submit" class="btn secondary">' +
+        "Send test email</button></div></form>" +
+    '<details style="margin-top:1rem"><summary><strong>' +
+      "How to connect Gmail (one-time setup)</strong></summary>" +
+      '<ol class="small" style="line-height:1.7">' +
+      "<li>Create a Google Sheet named <strong>First LifeSavers Email Log</strong> " +
+        "in the Gmail account that should send the emails.</li>" +
+      "<li>Extensions → Apps Script: paste <code>Code.gs</code> from the " +
+        "<code>google-apps-script</code> folder in the portal repository, " +
+        "then run <code>setupSheet</code> once.</li>" +
+      "<li>Project Settings → Script Properties: add <code>EMAIL_SECRET</code> " +
+        "with a long random value you make up.</li>" +
+      "<li>Deploy → New deployment → Web app (Execute as: Me, Who has " +
+        "access: Anyone). Copy the Web app URL.</li>" +
+      "<li>GitHub repo → Settings → Secrets and variables → Actions: add " +
+        "<code>GMAIL_SCRIPT_URL</code> (the URL) and " +
+        "<code>GMAIL_SCRIPT_SECRET</code> (the same secret). Never paste " +
+        "the secret in chat.</li>" +
+      "<li>Run the deploy workflow (Actions → Deploy portal), then come " +
+        "back here and send a test email.</li></ol>" +
+      '<p class="hint muted small">Full click-by-click steps are in ' +
+      "<code>google-apps-script/README.md</code> in the repository. " +
+      "Gmail quota: about 500 recipients/day on a free Gmail account, " +
+      "about 1,500–2,000/day on Google Workspace.</p></details></section>";
+
   setView(pageHead("Email outbox",
       '<button type="button" class="btn" id="process-emails">Send queued emails now</button>') +
+    statusCard +
     tabsHtml(tabs) +
     listSectionHtml("Emails", emails.length,
       emails.length
@@ -2251,9 +2566,16 @@ async function viewAdminEmails(params, query, seq) {
     ev.target.disabled = true;
     actAndRefresh(async function () {
       const res = await api("/api/admin/emails/process", { method: "POST", body: {} });
-      flash("Email processing done: " + (res.sent || 0) + " sent, " +
-        (res.failed || 0) + " failed, " + (res.skipped || 0) + " skipped.");
+      flash(res.message ||
+        ("Email processing done: " + (res.sent || 0) + " sent, " +
+          (res.failed || 0) + " failed, " + (res.skipped || 0) + " skipped."));
     });
+  });
+  bindForm(document.getElementById("test-email-form"), async function (form) {
+    const res = await api("/api/admin/emails/test",
+      { method: "POST", body: collect(form) });
+    flash(res.message || "Test email queued.");
+    route();
   });
 }
 
@@ -2463,7 +2785,14 @@ async function viewStudents(params, query, seq) {
       "<td>" + esc(s.phone || "—") + "</td>" +
       (isAdmin ? "<td>" + esc(s.instructor_name || "—") + "</td>" : "") +
       "<td>" + esc(fmtDate(s.created_at)) + "</td>" +
-      '<td><a class="btn small ghost" href="#/students/' + esc(s.id) + '">Open</a></td></tr>';
+      "<td>" + (s.has_account
+        ? '<span class="badge green">Has account</span>'
+        : '<span class="badge amber">Invite pending</span>') + "</td>" +
+      '<td><div class="btn-row">' +
+        '<a class="btn small ghost" href="#/students/' + esc(s.id) + '">Open</a>' +
+        '<button type="button" class="btn small secondary" data-student-invite="' +
+          esc(s.id) + '">' + (s.has_account ? "Email sign-in link" : "Resend invite") +
+        "</button></div></td></tr>";
   }).join("");
 
   setView(pageHead(isAdmin ? "Students" : "My students",
@@ -2472,7 +2801,7 @@ async function viewStudents(params, query, seq) {
       students.length
         ? '<div class="table-wrap"><table><thead><tr><th>Name</th><th>Email</th><th>Phone</th>' +
           (isAdmin ? "<th>Instructor</th>" : "") +
-          "<th>Added</th><th></th></tr></thead><tbody>" + rows + "</tbody></table></div>"
+          "<th>Added</th><th>Account</th><th></th></tr></thead><tbody>" + rows + "</tbody></table></div>"
         : '<p class="muted">No students found. Add the first one below.</p>',
       { addLabel: "Add student",
         searchPlaceholder: "Search name, email or phone…" }) +
@@ -2494,10 +2823,21 @@ async function viewStudents(params, query, seq) {
     const data = collect(form);
     if (data.instructor_id) data.instructor_id = idValue(data.instructor_id);
     const res = await api("/api/students", { method: "POST", body: data });
-    flash("Student added.");
+    flash("Student added. An invite email was queued for them.");
     if (res.item && res.item.id) location.hash = "#/students/" + res.item.id;
     route();
   });
+  document.getElementById("view")
+    .querySelectorAll("[data-student-invite]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        actAndRefresh(async function () {
+          const res = await api("/api/students/" +
+            encodeURIComponent(btn.dataset.studentInvite) + "/invite",
+            { method: "POST", body: {} });
+          flash(res.message || "Invite email queued.");
+        });
+      });
+    });
 }
 
 async function viewStudentDetail(params, query, seq) {
@@ -2539,7 +2879,13 @@ async function viewStudentDetail(params, query, seq) {
       '<button type="submit" class="btn secondary">Save details</button></form>' +
       '<dl class="kv" style="margin-top:1rem">' +
         (s.instructor_name ? "<dt>Instructor</dt><dd>" + esc(s.instructor_name) + "</dd>" : "") +
-        "<dt>Added</dt><dd>" + esc(fmtDate(s.created_at)) + "</dd></dl></section>" +
+        "<dt>Student account</dt><dd>" +
+          (s.has_account ? "Has an account (See my certificates)"
+            : "No account yet — invite by email") + "</dd>" +
+        "<dt>Added</dt><dd>" + esc(fmtDate(s.created_at)) + "</dd></dl>" +
+      '<button type="button" class="btn secondary" id="student-invite-btn">' +
+        (s.has_account ? "Email sign-in link" : "Send / resend invite email") +
+      "</button></section>" +
     '<section class="card"><h2>Notes</h2>' + notesHtml +
       '<form id="note-form" novalidate style="margin-top:1rem"><div class="alert" role="alert"></div>' +
       fieldHtml("Add a note", '<textarea name="body" required placeholder="e.g. Needs evening class, paid in full…"></textarea>') +
@@ -2556,6 +2902,14 @@ async function viewStudentDetail(params, query, seq) {
     flash("Student details saved.");
     route();
   });
+  document.getElementById("student-invite-btn")
+    .addEventListener("click", function () {
+      actAndRefresh(async function () {
+        const res = await api("/api/students/" + encodeURIComponent(id) +
+          "/invite", { method: "POST", body: {} });
+        flash(res.message || "Invite email queued.");
+      });
+    });
   bindForm(document.getElementById("note-form"), async function (form) {
     await api("/api/students/" + encodeURIComponent(id) + "/notes",
       { method: "POST", body: collect(form) });
@@ -2595,7 +2949,13 @@ async function viewIssueCertificate(params, query, seq) {
     const quals = (results[1].items || []).filter(function (q) {
       const days = daysUntil(q.expiry_date);
       return q.status === "approved" && (days === null || days >= 0);
-    });
+    }).concat((results[1].implied_items || []).map(function (q) {
+      return {
+        certificate_type_id: q.certificate_type_id || q.to_certificate_type_id,
+        type_name: q.type_name, organization: q.organization,
+        status: "approved", expiry_date: null,
+      };
+    }).filter(function (q) { return q.certificate_type_id; }));
     const seen = {};
     quals.forEach(function (q) {
       if (!seen[q.certificate_type_id]) {
@@ -2615,7 +2975,13 @@ async function viewIssueCertificate(params, query, seq) {
   }
 
   const preselectStudent = query.get("student_id") || "";
-  setView(pageHead("Issue certificate") + tokenNote +
+  const approvalNote = !isAdmin && state.user.certificate_approval_required
+    ? '<div class="alert info">Certificates you issue need admin ' +
+      "approval: they stay pending (not valid or downloadable) until " +
+      "an admin approves them.</div>"
+    : "";
+  setView(pageHead("Issue certificate") + instructorCertBannerHtml() +
+    tokenNote + approvalNote +
     (typeOptions.length === 0
       ? emptyHtml("No certificate types available",
           isAdmin
@@ -2679,7 +3045,11 @@ async function viewIssueCertificate(params, query, seq) {
       body.student_id = idValue(data.student_id);
     }
     const res = await api("/api/certificates", { method: "POST", body: body });
-    flash("Certificate issued and emailed to the student.");
+    flash(res.item && res.item.status === "pending_approval"
+      ? "Certificate submitted — it is pending admin approval and is " +
+        "not valid yet. The student was emailed."
+      : "Certificate issued and emailed to the student with a link to " +
+        "see/download it.");
     if (res.item && res.item.id) location.hash = "#/certificate/" + res.item.id;
     else location.hash = "#/certificates";
     route();
@@ -2690,6 +3060,7 @@ async function viewIssueCertificate(params, query, seq) {
 
 const CERT_FILTERS = [
   { value: "all", label: "All" },
+  { value: "pending", label: "Pending approval" },
   { value: "active", label: "Active" },
   { value: "expiring30", label: "Expiring 30d" },
   { value: "expiring60", label: "Expiring 60d" },
@@ -2793,6 +3164,24 @@ async function viewCertificate(params, query, seq) {
   const data = await api("/api/certificates/" + encodeURIComponent(params[0]));
   if (!stillCurrent(seq)) return;
   const cert = data.item || data;
+  if (cert.status === "pending_approval" || cert.status === "rejected") {
+    setView(pageHead("Certificate") +
+      '<div class="alert ' +
+        (cert.status === "pending_approval" ? "info" : "error") + '">' +
+        (cert.status === "pending_approval"
+          ? "This certificate is pending admin approval. It becomes " +
+            "valid and downloadable once an admin approves it."
+          : "This certificate was rejected and is not valid." +
+            (cert.approval_reason
+              ? " Reason: " + esc(cert.approval_reason) : "")) +
+      "</div>" +
+      '<section class="card"><dl class="kv">' +
+      "<dt>Student</dt><dd>" + esc(cert.student_name) + "</dd>" +
+      "<dt>Certificate</dt><dd>" + esc(cert.type_name) + "</dd>" +
+      "<dt>Serial</dt><dd>" + esc(cert.serial) + "</dd>" +
+      "<dt>Status</dt><dd>" + certBadge(cert) + "</dd></dl></section>");
+    return;
+  }
   setView(
     '<div class="toolbar no-print">' +
       '<a class="btn ghost" href="#/certificates">&larr; Certificates</a>' +
@@ -2806,6 +3195,319 @@ async function viewCertificate(params, query, seq) {
       "for the full design.</p>");
   document.getElementById("print-cert").addEventListener("click", function () {
     window.print();
+  });
+}
+
+/* --------------------- Instructor certificate -------------------------- */
+/* Same design family as the student certificate, clearly an Instructor
+   Certificate, with what they can teach by organization. */
+
+function instructorCertificateHtml(cert) {
+  const quals = (cert.qualifications || []).map(function (q) {
+    return esc(qualSummaryLabel(q));
+  });
+  return '<div class="certificate-sheet"><div class="certificate-inner">' +
+    (cert.expired ? '<div class="cert-stamp">Expired</div>' : "") +
+    '<img class="cert-logo" src="assets/logo.svg" alt="First LifeSavers">' +
+    '<div class="cert-rule"><span></span><span class="cert-rule-diamond"></span><span></span></div>' +
+    '<h2 class="cert-title">Instructor Certificate</h2>' +
+    '<p class="cert-presented">This is to certify that</p>' +
+    '<div class="cert-name">' + esc(cert.instructor_name) + "</div>" +
+    '<p class="cert-presented">is a certified First LifeSavers instructor' +
+      (quals.length ? ", approved to teach" : "") + "</p>" +
+    (quals.length
+      ? '<div class="cert-type cert-type-small">' + quals.join("<br>") + "</div>"
+      : "") +
+    '<div class="certificate-details">' +
+      '<div><div class="label">Issued / renewed</div><div class="value">' +
+        esc(fmtDate(cert.issued_date)) + "</div></div>" +
+      '<div><div class="label">Valid until</div><div class="value">' +
+        esc(fmtDate(cert.expiry_date)) + "</div></div>" +
+      '<div><div class="label">Certificate no.</div><div class="value">' +
+        esc(cert.serial || "—") + "</div></div>" +
+    "</div>" +
+    '<div class="cert-bottom">' +
+      '<div class="cert-signature">' +
+        '<div class="cert-signature-name">First LifeSavers</div>' +
+        '<div class="cert-signature-line"></div>' +
+        '<div class="cert-signature-label">Authorized signature</div>' +
+      "</div>" +
+      '<div class="cert-seal-wrap">' + SEAL_SVG + "</div>" +
+      '<div class="cert-verify-box">' +
+        '<div class="cert-verify-title">Verify this certificate</div>' +
+        "<p>Serial <strong>" + esc(cert.serial || "—") + "</strong><br>" +
+        "at app.firstlifesavers.com<br>(Verify a certificate)</p>" +
+      "</div>" +
+    "</div>" +
+  "</div></div>";
+}
+
+function instructorCertPageHtml(data, opts) {
+  opts = opts || {};
+  const cert = data.item || {};
+  const renewals = data.renewals || [];
+  return '<div class="toolbar no-print">' +
+      '<a class="btn ghost" href="' + esc(opts.backHref || "#/dashboard") +
+        '">&larr; Back</a>' +
+      (cert.expired
+        ? '<span class="badge red">Expired</span>'
+        : '<span class="badge green">Valid until ' +
+          esc(fmtDate(cert.expiry_date)) + "</span>") +
+      '<span class="spacer"></span>' +
+      (opts.canRenew
+        ? '<button type="button" class="btn secondary" id="renew-inst-cert">' +
+          "Renew (1 year)</button>"
+        : "") +
+      '<button type="button" class="btn" id="print-inst-cert">' +
+        "Print / save PDF</button>" +
+    "</div>" +
+    (cert.expired
+      ? '<div class="alert error no-print">This instructor certificate ' +
+        "expired on " + esc(fmtDate(cert.expiry_date)) + ". " +
+        (opts.canRenew
+          ? "Renew it to restore teaching/issuing."
+          : "Ask an admin to renew it — until then teaching and issuing " +
+            "certificates are blocked.") + "</div>"
+      : '<p class="muted no-print">Valid for one year of teaching. ' +
+        "An admin renews it before " + esc(fmtDate(cert.expiry_date)) +
+        ".</p>") +
+    instructorCertificateHtml(cert) +
+    (renewals.length
+      ? '<section class="card no-print"><h2>Renewal history</h2>' +
+        renewals.map(function (r) {
+          return '<div class="list-item"><div class="main">' +
+            "<strong>Renewed until " + esc(fmtDate(r.new_expiry_date)) +
+            "</strong><br><span class=\"muted small\">" +
+            esc(fmtDateTime(r.created_at)) +
+            (r.renewed_by_name
+              ? " by " + esc(r.renewed_by_name) : "") +
+            (r.previous_expiry_date
+              ? " · previous expiry " + esc(fmtDate(r.previous_expiry_date))
+              : "") + "</span></div></div>";
+        }).join("") + "</section>"
+      : "") +
+    '<p class="muted small no-print" style="text-align:center">' +
+      "Tip: in the print dialog choose Landscape and “Background " +
+      "graphics” for the full design.</p>";
+}
+
+function wireInstructorCertPage(instructorId, instructorName) {
+  const printBtn = document.getElementById("print-inst-cert");
+  if (printBtn) {
+    printBtn.addEventListener("click", function () { window.print(); });
+  }
+  const renewBtn = document.getElementById("renew-inst-cert");
+  if (renewBtn) {
+    renewBtn.addEventListener("click", function () {
+      if (!confirmAction("Renew " + (instructorName || "this instructor") +
+          "'s instructor certificate for one more year?")) return;
+      actAndRefresh(async function () {
+        const res = await api("/api/admin/instructors/" +
+          encodeURIComponent(instructorId) +
+          "/renew-instructor-certificate", { method: "POST", body: {} });
+        flash("Renewed until " + fmtDate(res.item.expiry_date) + ".");
+      });
+    });
+  }
+}
+
+async function viewMyInstructorCertificate(params, query, seq) {
+  setLoading();
+  const data = await api("/api/my/instructor-certificate");
+  if (!stillCurrent(seq)) return;
+  setView(pageHead("My instructor certificate") +
+    instructorCertPageHtml(data, { backHref: "#/account" }));
+  wireInstructorCertPage(state.user.id, state.user.name);
+}
+
+async function viewAdminInstructorCertificate(params, query, seq) {
+  setLoading();
+  const data = await api("/api/admin/instructors/" +
+    encodeURIComponent(params[0]) + "/instructor-certificate");
+  if (!stillCurrent(seq)) return;
+  const name = data.item ? data.item.instructor_name : "";
+  setView(pageHead("Instructor certificate" + (name ? " — " + name : "")) +
+    instructorCertPageHtml(data, {
+      backHref: "#/admin/instructors", canRenew: true,
+    }));
+  wireInstructorCertPage(params[0], name);
+}
+
+/* -------------------- Admin: certificate design ------------------------ */
+
+function sampleStudentCert() {
+  return {
+    student_name: "Yaakov Cohen", type_name: "CPR/AED",
+    organization: "AHA", instructor_name: "Sample Instructor",
+    issue_date: todayISO(),
+    expiry_date: (function () {
+      const d = new Date(); d.setFullYear(d.getFullYear() + 2);
+      return d.toISOString().slice(0, 10);
+    })(),
+    serial: "FLS-SAMPLE-000001", status: "active",
+  };
+}
+function sampleInstructorCert() {
+  return {
+    instructor_name: "Sample Instructor",
+    qualifications: [
+      { type_name: "BLS", organization: "AHA" },
+      { type_name: "Heartsaver", organization: "AHA",
+        implied: true, included_with: "BLS" },
+      { type_name: "First Aid", organization: "Red Cross" },
+    ],
+    issued_date: todayISO(),
+    expiry_date: (function () {
+      const d = new Date(); d.setFullYear(d.getFullYear() + 1);
+      return d.toISOString().slice(0, 10);
+    })(),
+    serial: "FLS-INST-SAMPLE", expired: false,
+  };
+}
+
+async function viewAdminCertificateDesign(params, query, seq) {
+  setView(pageHead("Certificate design") +
+    '<p class="muted">This is exactly how certificates look when printed ' +
+      "or saved as PDF (sample data). Real certificates use the same " +
+      "design with the real names, dates and serial. Validity periods " +
+      'are set in <a href="#/admin/certificate-types">Certificate types</a>; ' +
+      "instructor certificates are valid for one year.</p>" +
+    '<section class="card"><div class="page-head" style="margin-bottom:.6rem">' +
+      "<h2>Student certificate</h2>" +
+      '<div class="btn-row"><button type="button" class="btn secondary" ' +
+        'data-print-preview="student">Print sample</button>' +
+        '<a class="btn ghost" href="certificate-sample.html" target="_blank" ' +
+        'rel="noopener">Open sample page</a></div></div>' +
+      '<div class="cert-preview" data-preview="student">' +
+        certificateHtml(sampleStudentCert()) + "</div></section>" +
+    '<section class="card"><div class="page-head" style="margin-bottom:.6rem">' +
+      "<h2>Instructor certificate</h2>" +
+      '<div class="btn-row"><button type="button" class="btn secondary" ' +
+        'data-print-preview="instructor">Print sample</button></div></div>' +
+      '<p class="muted small">Every approved instructor gets one. It ' +
+        "lists what they can teach by organization and expires after " +
+        "one year; renew it from Admin → Instructors &amp; tokens.</p>" +
+      '<div class="cert-preview" data-preview="instructor">' +
+        instructorCertificateHtml(sampleInstructorCert()) +
+      "</div></section>");
+  document.getElementById("view")
+    .querySelectorAll("[data-print-preview]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        document.body.dataset.printPreview = btn.dataset.printPreview;
+        window.print();
+        setTimeout(function () {
+          delete document.body.dataset.printPreview;
+        }, 500);
+      });
+    });
+}
+
+/* ------------------- Admin: certificate approvals ---------------------- */
+
+async function viewAdminCertificateApprovals(params, query, seq) {
+  setLoading();
+  const status = query.get("status") || "pending";
+  const results = await Promise.all([
+    api("/api/admin/certificate-approvals?status=" + encodeURIComponent(status)),
+    api("/api/admin/settings"),
+  ]);
+  if (!stillCurrent(seq)) return;
+  const certs = results[0].items || [];
+  const settings = results[1] || {};
+
+  const tabs = ["pending", "approved", "rejected", "all"].map(function (s) {
+    return {
+      href: "#/admin/certificate-approvals?status=" + s,
+      label: s.charAt(0).toUpperCase() + s.slice(1),
+      active: status === s,
+    };
+  });
+
+  const rows = certs.map(function (c) {
+    const actions = [];
+    if (c.status === "pending_approval") {
+      actions.push('<button type="button" class="btn small" data-cert-approve="' +
+        esc(c.id) + '">Approve</button>');
+      actions.push('<button type="button" class="btn small danger-ghost" ' +
+        'data-cert-reject="' + esc(c.id) + '">Reject</button>');
+    } else if (c.status !== "rejected") {
+      actions.push('<a class="btn small ghost" href="#/certificate/' +
+        esc(c.id) + '">Print</a>');
+    }
+    return "<tr>" +
+      "<td><strong>" + esc(c.student_name) + "</strong>" +
+        (c.student_email ? '<br><span class="muted small">' +
+          esc(c.student_email) + "</span>" : "") + "</td>" +
+      "<td>" + esc(c.type_name) +
+        (c.organization ? '<br><span class="muted small">' +
+          esc(c.organization) + "</span>" : "") + "</td>" +
+      "<td>" + esc(c.instructor_name || "—") + "</td>" +
+      "<td>" + esc(fmtDate(c.issue_date)) + "</td>" +
+      "<td>" + esc(fmtDate(c.expiry_date)) + "</td>" +
+      "<td>" + certBadge(c) +
+        (c.approval_reason ? '<br><span class="muted small">' +
+          esc(c.approval_reason) + "</span>" : "") + "</td>" +
+      '<td class="small muted">' + esc(c.serial || "") + "</td>" +
+      '<td><div class="btn-row">' + actions.join("") + "</div></td></tr>";
+  }).join("");
+
+  setView(pageHead("Certificate approvals") + tabsHtml(tabs) +
+    listSectionHtml("Certificates", certs.length,
+      certs.length
+        ? '<div class="table-wrap"><table><thead><tr><th>Student</th>' +
+          "<th>Certificate</th><th>Instructor</th><th>Issued</th>" +
+          "<th>Expires</th><th>Status</th><th>Serial</th><th>Actions</th>" +
+          "</tr></thead><tbody>" + rows + "</tbody></table></div>"
+        : '<p class="muted">No certificates in this list. ' +
+          (status === "pending"
+            ? "Nothing is waiting for your approval."
+            : "") + "</p>",
+      { searchPlaceholder: "Search student, instructor, certificate or serial…" }) +
+    '<section class="card"><h2>Approval setting</h2>' +
+      '<label class="checkbox-row"><input type="checkbox" id="global-cert-approval"' +
+        (settings.certificates_need_admin_approval ? " checked" : "") +
+        "> Certificates issued by instructors need admin approval</label>" +
+      '<p class="hint muted small">Pending certificates are not valid and ' +
+      "students cannot download them until you approve. Rejecting refunds " +
+      "the instructor's token. Override per instructor in " +
+      '<a href="#/admin/instructors">Instructors &amp; tokens</a> ' +
+      "(always / never). Your own certificates never need approval. " +
+      "Default is off.</p></section>");
+
+  const view = document.getElementById("view");
+  document.getElementById("global-cert-approval")
+    .addEventListener("change", function (ev) {
+      actAndRefresh(async function () {
+        await api("/api/admin/settings", {
+          method: "PATCH",
+          body: { certificates_need_admin_approval: ev.target.checked },
+        });
+      }, ev.target.checked
+        ? "Instructor certificates now need your approval."
+        : "Instructor certificates no longer need approval.");
+    });
+  view.querySelectorAll("[data-cert-approve]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      actAndRefresh(async function () {
+        await api("/api/admin/certificate-approvals/" +
+          encodeURIComponent(btn.dataset.certApprove) + "/approve",
+          { method: "POST", body: {} });
+        refreshApprovalBadge();
+      }, "Certificate approved — it is now valid and the student was emailed.");
+    });
+  });
+  view.querySelectorAll("[data-cert-reject]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      const reason = window.prompt(
+        "Reason for rejecting (shown to the instructor):", "");
+      if (reason === null) return;
+      actAndRefresh(async function () {
+        await api("/api/admin/certificate-approvals/" +
+          encodeURIComponent(btn.dataset.certReject) + "/reject",
+          { method: "POST", body: reason ? { reason: reason } : {} });
+        refreshApprovalBadge();
+      }, "Certificate rejected. The instructor was notified and any token refunded.");
+    });
   });
 }
 
@@ -3052,7 +3754,10 @@ async function viewClassDetail(params, query, seq) {
     const resultBox = document.getElementById("issue-roster-result");
     resultBox.innerHTML =
       '<div class="alert ' + (skipped.length ? "info" : "success") + '">' +
-      esc(issued.length) + " certificate(s) issued" +
+      esc(issued.length) + " certificate(s) " +
+        (issued.some(function (c) { return c.status === "pending_approval"; })
+          ? "submitted (pending admin approval)"
+          : "issued") +
       (skipped.length ? ", " + esc(skipped.length) + " skipped." : ".") + "</div>" +
       (skipped.length
         ? "<ul>" + skipped.map(function (s) {
@@ -3406,6 +4111,18 @@ async function refreshChatBadge() {
   try {
     const data = await api("/api/chat/unread-count");
     setChatBadge(data.unread_count || 0);
+  } catch (e) { /* badge is best-effort */ }
+}
+/* Admin badge: certificates waiting for approval. */
+async function refreshApprovalBadge() {
+  if (!state.user || state.user.role !== "admin") return;
+  try {
+    const data = await api("/api/notifications/unread-count");
+    const count = data.pending_certificate_approvals || 0;
+    document.querySelectorAll("[data-approval-badge]").forEach(function (el) {
+      el.textContent = count > 99 ? "99+" : String(count);
+      el.hidden = !count;
+    });
   } catch (e) { /* badge is best-effort */ }
 }
 function setChatBadge(count) {
