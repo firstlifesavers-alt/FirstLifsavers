@@ -1,0 +1,75 @@
+name: Deploy portal
+
+# Self-running deployment: every push to main (re)deploys the Cloudflare
+# Worker, applies the database schema, and updates docs/config.js with the
+# live API address. One-time setup: add these repository secrets under
+# Settings -> Secrets and variables -> Actions:
+#   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, SETUP_CODE
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "worker/**"
+      - "docs/**"
+      - "scripts/**"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+
+concurrency:
+  group: deploy-portal
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Deploy Worker to Cloudflare
+        id: deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          SETUP_CODE: ${{ secrets.SETUP_CODE }}
+        run: bash scripts/deploy.sh
+
+      - name: Commit updated API address if it changed
+        run: |
+          if git diff --quiet -- docs/config.js; then
+            echo "docs/config.js already points at ${{ steps.deploy.outputs.api_url }}"
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add docs/config.js
+            git commit -m "Point portal at deployed API ${{ steps.deploy.outputs.api_url }} [skip ci]"
+            git push
+          fi
+
+      - name: Enable GitHub Pages from docs/ (if not already on)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          status=$(gh api "repos/${{ github.repository }}/pages" --jq '.status' 2>/dev/null || echo "missing")
+          if [ "$status" = "missing" ]; then
+            gh api -X POST "repos/${{ github.repository }}/pages" \
+              -f "source[branch]=main" -f "source[path]=/docs" || \
+              echo "Pages could not be enabled automatically; enable it in Settings -> Pages (main, /docs)."
+          else
+            echo "GitHub Pages already enabled (status: $status)"
+          fi
+
+      - name: Summary
+        run: |
+          echo "Portal API: ${{ steps.deploy.outputs.api_url }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Portal site: https://app.firstlifesavers.com (once the domain is attached)" >> "$GITHUB_STEP_SUMMARY"
