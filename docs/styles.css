@@ -291,6 +291,34 @@ body.drawer-open { overflow: hidden; }
   margin-bottom: 1rem;
 }
 .card > h2:first-child, .card > h3:first-child { margin-top: 0; }
+.list-heading { margin: .2rem 0 1rem; }
+.count-pill {
+  display: inline-block; vertical-align: middle;
+  background: var(--navy); color: #fff; border-radius: 999px;
+  font-size: .78rem; font-weight: 700; line-height: 1;
+  padding: .28rem .55rem; margin-left: .25rem;
+}
+/* Collapsible "Add ..." section below the list on management screens. */
+details.add-card { padding: 0; overflow: hidden; }
+details.add-card > summary {
+  list-style: none; cursor: pointer; user-select: none;
+  display: flex; align-items: center; gap: .6rem;
+  font-weight: 700; font-size: 1.05rem; color: var(--navy);
+  padding: 1rem 1.1rem; min-height: 52px; box-sizing: border-box;
+}
+details.add-card > summary::-webkit-details-marker { display: none; }
+details.add-card > summary:hover { background: #f6f8fc; }
+details.add-card .add-plus {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 28px; height: 28px; border-radius: 50%; flex: 0 0 auto;
+  background: var(--red); color: #fff; font-size: 1.15rem; font-weight: 800;
+  line-height: 1; transition: transform .15s ease;
+}
+details.add-card[open ] .add-plus { transform: rotate(45deg); }
+details.add-card .add-body {
+  padding: 0 1.1rem 1.1rem; border-top: 1px solid var(--border);
+  padding-top: 1rem;
+}
 .grid { display: grid; gap: 1rem; }
 .grid.cols-2 { grid-template-columns: 1fr; }
 .grid.cols-3 { grid-template-columns: 1fr; }

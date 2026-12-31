@@ -2055,3 +2055,30 @@ test('chat images: announcement with image is admin-only; delete removes image',
     'announcement toggle rendered only for admins');
   assert.ok(appJs.includes('id="chat-image-file"'), 'attach input exists');
 });
+
+test('management screens show the list first, then the add option', () => {
+  const appJs = readFileSync(new URL('../docs/app.js', import.meta.url), 'utf8');
+  // Each pair: [list marker, add marker] — list must appear first in source,
+  // which is the render order in the setView() call for that screen.
+  const pairs = [
+    ['listSectionHtml("Instructors"', 'addSectionHtml("Add instructor"'],
+    ['listSectionHtml("Qualifications"', 'addSectionHtml("Assign what an instructor can teach"'],
+    ['list-heading">Organizations', 'addSectionHtml("Add organization"'],
+    ['listSectionHtml("Certificate types"', 'addSectionHtml(editing ? "Edit certificate type"'],
+    ['listSectionHtml("Your qualifications by organization"', 'addSectionHtml("Add a qualification"'],
+    ['listSectionHtml("Token history"', 'addSectionHtml("Request more tokens"'],
+    ['listSectionHtml(isAdmin ? "Students"', 'addSectionHtml("Add student"'],
+    ['listSectionHtml(isAdmin ? "Classes"', 'addSectionHtml(editing ? "Edit class"'],
+    ['listSectionHtml("Roster"', 'addSectionHtml("Add student manually"'],
+    // Jobs: form const is defined first but rendered after the list.
+    ['list-heading">' + "' + (isAdmin ? \"Jobs\"", '    adminForm);'],
+  ];
+  for (const [listMarker, addMarker] of pairs) {
+    const listAt = appJs.indexOf(listMarker);
+    const addAt = appJs.indexOf(addMarker);
+    assert.ok(listAt !== -1, `list marker missing: ${listMarker}`);
+    assert.ok(addAt !== -1, `add marker missing: ${addMarker}`);
+    assert.ok(listAt < addAt,
+      `list must come before add: ${listMarker} vs ${addMarker}`);
+  }
+});

@@ -346,6 +346,21 @@ function pageHead(title, actionsHtml) {
   return '<div class="page-head"><h1>' + esc(title) + "</h1>" +
     (actionsHtml ? '<div class="btn-row">' + actionsHtml + "</div>" : "") + "</div>";
 }
+/* Management screens show the existing LIST first, then the add option
+   below it (Abe's rule, same on every screen). The add form lives in a
+   collapsible section so the list is what you see when the page opens;
+   it opens by itself when editing or when the list is empty. */
+function listSectionHtml(title, count, bodyHtml) {
+  return '<section class="card list-card"><h2>' + esc(title) +
+    ' <span class="count-pill">' + esc(count) + "</span></h2>" +
+    bodyHtml + "</section>";
+}
+function addSectionHtml(title, bodyHtml, open) {
+  return '<details class="card add-card"' + (open ? " open" : "") + ">" +
+    '<summary><span class="add-plus" aria-hidden="true">+</span> ' +
+    esc(title) + "</summary>" +
+    '<div class="add-body">' + bodyHtml + "</div></details>";
+}
 /** Filter tabs. items: [{href,label,active}] — hrefs are hash routes we build. */
 function tabsHtml(items) {
   return '<nav class="tabs">' + items.map(function (t) {
@@ -711,6 +726,16 @@ function setView(html) {
   flashMsg = null;
   view.innerHTML = flashHtml + html;
   hydrateAvatars(view);
+  // Edit forms live below the list; when an Edit link was clicked, bring
+  // the opened edit section into view instead of leaving it off-screen.
+  if (/[?&]edit=/.test(location.hash)) {
+    const editCard = view.querySelector(".add-card[open]");
+    if (editCard) {
+      requestAnimationFrame(function () {
+        editCard.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    }
+  }
 }
 function setLoading() { setView(loadingHtml()); }
 function setError(err) {
@@ -1457,6 +1482,28 @@ async function viewAdminInstructors(params, query, seq) {
   }).join("");
 
   setView(pageHead("Instructors") + tabsHtml(tabs) +
+    listSectionHtml("Instructors", instructors.length,
+      instructors.length
+        ? '<div class="table-wrap"><table><thead><tr><th>Instructor</th><th>Status</th>' +
+          "<th>Qualifications</th><th>Certificates</th><th>Directory</th><th>Actions</th>" +
+          "</tr></thead><tbody>" + rows + "</tbody></table></div>"
+        : '<p class="muted">No instructors in this list yet. Add the first one below.</p>') +
+    addSectionHtml("Add instructor",
+      '<form id="add-instructor-form" novalidate><div class="alert" role="alert"></div>' +
+      '<div class="form-grid">' +
+        fieldHtml("Full name *", inputHtml("name", "text", "", " required")) +
+        fieldHtml("Email *", inputHtml("email", "email", "", " required")) +
+        fieldHtml("Phone", inputHtml("phone", "tel")) +
+        fieldHtml("Gender *", genderSelectHtml("gender", "")) +
+        fieldHtml("Password", inputHtml("password", "password"),
+          "Leave blank to generate a temporary password (shown once).") +
+        fieldHtml("Certificate mode",
+          '<select name="certificate_mode">' +
+            optionsHtml([{ value: "free", label: "Free" }, { value: "tokens", label: "Tokens" }], "free") +
+          "</select>") +
+      "</div>" +
+      '<button type="submit" class="btn">Add instructor</button></form>',
+      !instructors.length) +
     '<section class="card"><h2>Directory visibility</h2>' +
       '<label class="checkbox-row"><input type="checkbox" id="global-directory"' +
         (settings.instructors_can_see_directory ? " checked" : "") +
@@ -1474,30 +1521,7 @@ async function viewAdminInstructors(params, query, seq) {
       "active instructors (name, gender, and what they can teach) at " +
       '<a href="instructors.html" target="_blank" rel="noopener">instructors.html</a>. ' +
       "Phone numbers stay hidden unless you turn them on. " +
-      "Use “Show on public page” per instructor to hide someone.</p></section>" +
-    '<section class="card"><h2>Add instructor</h2>' +
-      '<form id="add-instructor-form" novalidate><div class="alert" role="alert"></div>' +
-      '<div class="form-grid">' +
-        fieldHtml("Full name *", inputHtml("name", "text", "", " required")) +
-        fieldHtml("Email *", inputHtml("email", "email", "", " required")) +
-        fieldHtml("Phone", inputHtml("phone", "tel")) +
-        fieldHtml("Gender *", genderSelectHtml("gender", "")) +
-        fieldHtml("Password", inputHtml("password", "password"),
-          "Leave blank to generate a temporary password (shown once).") +
-        fieldHtml("Certificate mode",
-          '<select name="certificate_mode">' +
-            optionsHtml([{ value: "free", label: "Free" }, { value: "tokens", label: "Tokens" }], "free") +
-          "</select>") +
-      "</div>" +
-      '<button type="submit" class="btn">Add instructor</button></form></section>' +
-    '<section class="card">' +
-      (instructors.length
-        ? '<div class="table-wrap"><table><thead><tr><th>Instructor</th><th>Status</th>' +
-          "<th>Qualifications</th><th>Certificates</th><th>Directory</th><th>Actions</th>" +
-          "</tr></thead><tbody>" + rows + "</tbody></table></div>"
-        : '<p class="muted">No instructors in this list.</p>') +
-    "</section>");
-
+      "Use “Show on public page” per instructor to hide someone.</p></section>");
   const view = document.getElementById("view");
 
   document.getElementById("global-directory").addEventListener("change", function (ev) {
@@ -1723,11 +1747,14 @@ async function viewAdminQualifications(params, query, seq) {
       '<td><div class="btn-row">' + actions.join("") + "</div></td></tr>";
   }).join("");
 
-  setView(pageHead("Qualifications") +
-    '<section class="card"><h2>What is a qualification?</h2>' +
-      '<p class="muted small">' + esc(QUALIFICATIONS_HELP) + "</p></section>" +
-    tabsHtml(tabs) +
-    '<section class="card"><h2>Assign what an instructor can teach</h2>' +
+  setView(pageHead("Qualifications") + tabsHtml(tabs) +
+        listSectionHtml("Qualifications", quals.length,
+      quals.length
+        ? '<div class="table-wrap"><table><thead><tr><th>Instructor</th><th>Type</th>' +
+          "<th>Organization</th><th>Expires</th><th>Status</th><th>Submitted</th><th>Actions</th>" +
+          "</tr></thead><tbody>" + rows + "</tbody></table></div>"
+        : '<p class="muted">No qualifications in this list yet. Assign one below.</p>') +
+    addSectionHtml("Assign what an instructor can teach",
       '<p class="muted small">Creates an approved qualification immediately, no proof needed. ' +
       "Pick the organization first — the certificate list only shows what that " +
       "organization can give. An instructor can teach for multiple organizations: " +
@@ -1742,15 +1769,9 @@ async function viewAdminQualifications(params, query, seq) {
         orgCertFieldsHtml(organizations) +
         fieldHtml("Qualification expiry", inputHtml("expiry_date", "date")) +
       "</div>" +
-      '<button type="submit" class="btn">Assign qualification</button></form></section>' +
-    '<section class="card">' +
-      (quals.length
-        ? '<div class="table-wrap"><table><thead><tr><th>Instructor</th><th>Type</th>' +
-          "<th>Organization</th><th>Expires</th><th>Status</th><th>Submitted</th><th>Actions</th>" +
-          "</tr></thead><tbody>" + rows + "</tbody></table></div>"
-        : '<p class="muted">No qualifications in this list.</p>') +
-    "</section>");
-
+      '<button type="submit" class="btn">Assign qualification</button></form>', !quals.length) +
+    '<section class="card"><h2>What is a qualification?</h2>' +
+      '<p class="muted small">' + esc(QUALIFICATIONS_HELP) + "</p></section>");
   wireOrgCertDropdowns(document.getElementById("assign-qual-form"), organizations);
   bindForm(document.getElementById("assign-qual-form"), async function (form) {
     const data = collect(form);
@@ -1857,6 +1878,17 @@ async function viewAdminOrganizations(params, query, seq) {
   }).join("");
 
   setView(pageHead("Organizations") +
+    '<h2 class="list-heading">Organizations <span class="count-pill">' +
+      esc(organizations.length) + "</span></h2>" +
+    (cards || '<section class="card"><p class="muted">No organizations yet. Add the first one below.</p></section>') +
+    addSectionHtml("Add organization",
+      '<form id="add-org-form" novalidate><div class="alert" role="alert"></div>' +
+      '<div class="form-grid">' +
+        fieldHtml("Organization name *",
+          inputHtml("name", "text", "", ' required placeholder="American Heart Association"')) +
+        fieldHtml("Short name", inputHtml("short_name", "text", "", ' placeholder="AHA"')) +
+      "</div>" +
+      '<button type="submit" class="btn">Add organization</button></form>', !organizations.length) +
     '<section class="card"><h2>Organizations &amp; their certificates</h2>' +
     '<p class="muted small">An organization is who the instructor is certified ' +
     "under — for example the AHA or the Red Cross. Select which certificates " +
@@ -1865,20 +1897,10 @@ async function viewAdminOrganizations(params, query, seq) {
     "(for example BLS under the AHA, First Aid under the Red Cross). " +
     "One instructor can teach for multiple organizations. Under each " +
     "organization you can also set included qualifications — for example, " +
-    "BLS under the AHA also qualifies an instructor for Heartsaver.</p></section>" +
-    '<section class="card"><h2>Add organization</h2>' +
-      '<form id="add-org-form" novalidate><div class="alert" role="alert"></div>' +
-      '<div class="form-grid">' +
-        fieldHtml("Organization name *",
-          inputHtml("name", "text", "", ' required placeholder="American Heart Association"')) +
-        fieldHtml("Short name", inputHtml("short_name", "text", "", ' placeholder="AHA"')) +
-      "</div>" +
-      '<button type="submit" class="btn">Add organization</button></form></section>' +
-    (cards || '<section class="card"><p class="muted">No organizations yet.</p></section>'));
-
+    "BLS under the AHA also qualifies an instructor for Heartsaver.</p></section>");
   bindForm(document.getElementById("add-org-form"), async function (form) {
     await api("/api/admin/organizations", { method: "POST", body: collect(form) });
-    flash("Organization added. Now select its certificates below.");
+    flash("Organization added. Now select its certificates in its card above.");
     route();
   });
   const view = document.getElementById("view");
@@ -1993,7 +2015,13 @@ async function viewAdminCertTypes(params, query, seq) {
   }).join("");
 
   setView(pageHead("Certificate types") +
-    '<section class="card"><h2>' + (editing ? "Edit type" : "Add certificate type") + "</h2>" +
+        listSectionHtml("Certificate types", types.length,
+      types.length
+        ? '<div class="table-wrap"><table><thead><tr><th>Name</th><th>Code</th>' +
+          "<th>Validity</th><th>Status</th><th>Actions</th></tr></thead><tbody>" +
+          rows + "</tbody></table></div>"
+        : '<p class="muted">No certificate types yet. Add the first one below.</p>') +
+        addSectionHtml(editing ? "Edit certificate type" : "Add certificate type",
       '<form id="type-form" novalidate><div class="alert" role="alert"></div>' +
       '<div class="form-grid">' +
         fieldHtml("Name *", inputHtml("name", "text", editing ? editing.name : "", " required"),
@@ -2006,15 +2034,7 @@ async function viewAdminCertTypes(params, query, seq) {
       '<div class="btn-row"><button type="submit" class="btn">' +
         (editing ? "Save changes" : "Add type") + "</button>" +
         (editing ? '<a class="btn ghost" href="#/admin/certificate-types">Cancel edit</a>' : "") +
-      "</div></form></section>" +
-    '<section class="card">' +
-      (types.length
-        ? '<div class="table-wrap"><table><thead><tr><th>Name</th><th>Code</th>' +
-          "<th>Validity</th><th>Status</th><th>Actions</th></tr></thead><tbody>" +
-          rows + "</tbody></table></div>"
-        : '<p class="muted">No certificate types yet. Add the first one above.</p>') +
-    "</section>");
-
+      "</div></form>", !!editing || !types.length));
   bindForm(document.getElementById("type-form"), async function (form) {
     const data = collect(form, true);
     data.validity_months = Number(data.validity_months);
@@ -2075,13 +2095,12 @@ async function viewAdminEmails(params, query, seq) {
   setView(pageHead("Email outbox",
       '<button type="button" class="btn" id="process-emails">Send queued emails now</button>') +
     tabsHtml(tabs) +
-    '<section class="card">' +
-      (emails.length
+    listSectionHtml("Emails", emails.length,
+      emails.length
         ? '<div class="table-wrap"><table><thead><tr><th>To</th><th>Subject</th>' +
           "<th>Status</th><th>Provider</th><th>Queued</th><th>Sent</th></tr></thead><tbody>" +
           rows + "</tbody></table></div>"
-        : '<p class="muted">No emails in this list.</p>') +
-    "</section>");
+        : '<p class="muted">No emails in this list.</p>'));
 
   document.getElementById("process-emails").addEventListener("click", function (ev) {
     ev.target.disabled = true;
@@ -2150,9 +2169,11 @@ async function viewMyQualifications(params, query, seq) {
   }).join("");
 
   setView(pageHead("My qualifications") +
-    '<section class="card"><h2>What is a qualification?</h2>' +
-      '<p class="muted small">' + esc(QUALIFICATIONS_HELP) + "</p></section>" +
-    '<section class="card"><h2>Add a qualification</h2>' +
+        listSectionHtml("Your qualifications by organization", quals.length + impliedQuals.length,
+      byOrg.size
+        ? groupedHtml
+        : '<p class="muted">No qualifications yet. Submit your first one below.</p>') +
+    addSectionHtml("Add a qualification",
       '<p class="muted small">You can teach for multiple organizations — ' +
       "add one qualification per organization/certificate (for example BLS " +
       "under the AHA and First Aid under the Red Cross). Choose the " +
@@ -2166,13 +2187,9 @@ async function viewMyQualifications(params, query, seq) {
         fieldHtml("Proof file *",
           '<input type="file" name="proof" required accept=".pdf,.jpg,.jpeg,.png,.webp">') +
       "</div>" +
-      '<button type="submit" class="btn">Submit for approval</button></form></section>' +
-    '<section class="card"><h2>Your qualifications by organization</h2>' +
-      (byOrg.size
-        ? groupedHtml
-        : '<p class="muted">No qualifications yet. Submit your first one above.</p>') +
-    "</section>");
-
+      '<button type="submit" class="btn">Submit for approval</button></form>', !byOrg.size) +
+    '<section class="card"><h2>What is a qualification?</h2>' +
+      '<p class="muted small">' + esc(QUALIFICATIONS_HELP) + "</p></section>");
   wireOrgCertDropdowns(document.getElementById("qual-form"), organizations);
   bindForm(document.getElementById("qual-form"), async function (form) {
     const fileInput = form.querySelector('input[name="proof"]');
@@ -2208,27 +2225,26 @@ async function viewTokens(params, query, seq) {
   }).join("");
 
   setView(pageHead("Tokens") +
+    
     '<div class="grid stats">' +
       statCard("Token balance", data.balance) +
       statCard("Certificate mode", data.mode === "tokens" ? "Tokens (1 per certificate)" : "Free") +
     "</div>" +
-    (data.mode === "tokens"
-      ? '<section class="card"><h2>Request more tokens</h2>' +
+        listSectionHtml("Token history", ledger.length,
+      ledger.length
+        ? '<div class="table-wrap"><table><thead><tr><th>When</th><th>Change</th>' +
+          "<th>Reason</th><th>Certificate</th></tr></thead><tbody>" + rows + "</tbody></table></div>"
+        : '<p class="muted">No token activity yet.</p>') +
+        (data.mode === "tokens"
+      ? addSectionHtml("Request more tokens",
         '<form id="token-request-form" novalidate><div class="alert" role="alert"></div>' +
         '<div class="form-grid">' +
           fieldHtml("How many tokens?", inputHtml("amount", "number", 8, ' required min="1"')) +
           fieldHtml("Note", inputHtml("note", "text", "", ' placeholder="e.g. paid by Zelle"')) +
         "</div>" +
-        '<button type="submit" class="btn">Send request to admin</button></form></section>'
+        '<button type="submit" class="btn">Send request to admin</button></form>')
       : '<div class="alert info">Your account is in free mode — issuing certificates ' +
-        "doesn't use tokens.</div>") +
-    '<section class="card"><h2>Token history</h2>' +
-      (ledger.length
-        ? '<div class="table-wrap"><table><thead><tr><th>When</th><th>Change</th>' +
-          "<th>Reason</th><th>Certificate</th></tr></thead><tbody>" + rows + "</tbody></table></div>"
-        : '<p class="muted">No token activity yet.</p>') +
-    "</section>");
-
+        "doesn't use tokens.</div>"));
   const form = document.getElementById("token-request-form");
   if (form) {
     bindForm(form, async function (f) {
@@ -2273,6 +2289,8 @@ async function viewDirectory(params, query, seq) {
       "<p>" + (quals || '<span class="muted small">No approved qualifications listed.</span>') + "</p></article>";
   }).join("");
   setView(pageHead("Instructor directory") +
+    '<h2 class="list-heading">Instructors <span class="count-pill">' +
+      esc(people.length) + "</span></h2>" +
     (people.length
       ? '<div class="grid cols-3">' + cards + "</div>"
       : emptyHtml("No instructors listed", "Nobody is in the directory yet.")));
@@ -2310,7 +2328,13 @@ async function viewStudents(params, query, seq) {
       '<button type="submit" class="btn secondary">Search</button>' +
       (search ? '<a class="btn ghost" href="#/students">Clear</a>' : "") +
     "</form>" +
-    '<section class="card"><h2>Add student</h2>' +
+        listSectionHtml(isAdmin ? "Students" : "My students", students.length,
+      students.length
+        ? '<div class="table-wrap"><table><thead><tr><th>Name</th><th>Email</th><th>Phone</th>' +
+          (isAdmin ? "<th>Instructor</th>" : "") +
+          "<th>Added</th><th></th></tr></thead><tbody>" + rows + "</tbody></table></div>"
+        : '<p class="muted">No students found. Add the first one below.</p>') +
+    addSectionHtml("Add student",
       '<form id="add-student-form" novalidate><div class="alert" role="alert"></div>' +
       '<div class="form-grid">' +
         fieldHtml("Full name *", inputHtml("name", "text", "", " required")) +
@@ -2323,15 +2347,7 @@ async function viewStudents(params, query, seq) {
                 "", "None (admin)") + "</select>")
           : "") +
       "</div>" +
-      '<button type="submit" class="btn">Add student</button></form></section>' +
-    '<section class="card">' +
-      (students.length
-        ? '<div class="table-wrap"><table><thead><tr><th>Name</th><th>Email</th><th>Phone</th>' +
-          (isAdmin ? "<th>Instructor</th>" : "") +
-          "<th>Added</th><th></th></tr></thead><tbody>" + rows + "</tbody></table></div>"
-        : '<p class="muted">No students found.</p>') +
-    "</section>");
-
+      '<button type="submit" class="btn">Add student</button></form>', !students.length));
   document.getElementById("student-search").addEventListener("submit", function (ev) {
     ev.preventDefault();
     const value = ev.target.search.value.trim();
@@ -2576,12 +2592,11 @@ async function viewCertificates(params, query, seq) {
       '<button type="submit" class="btn secondary">Search</button>' +
       (search ? '<a class="btn ghost" href="#/certificates?filter=' + esc(filter) + '">Clear</a>' : "") +
     "</form>" +
-    '<section class="card">' +
+    listSectionHtml(title, certs.length,
       certificatesTable(certs, {
         canManage: role !== "student",
         showInstructor: role === "admin",
-      }) +
-    "</section>");
+      })));
 
   document.getElementById("cert-search").addEventListener("submit", function (ev) {
     ev.preventDefault();
@@ -2770,16 +2785,14 @@ async function viewClasses(params, query, seq) {
 
   setView(pageHead(isAdmin ? "Classes (all)" : "My classes",
       '<a class="btn secondary" href="classes.html">Public classes page</a>') +
-    '<section class="card"><h2>' + (editing ? "Edit class" : "Create a class") + "</h2>" +
-      classFormHtml(editing, types, instructors, isAdmin) + "</section>" +
-    '<section class="card">' +
-      (classes.length
+        listSectionHtml(isAdmin ? "Classes" : "My classes", classes.length,
+      classes.length
         ? '<div class="table-wrap"><table><thead><tr><th>Class</th><th>When / where</th>' +
           "<th>Owner</th><th>Seats</th><th>Status</th><th>Actions</th></tr></thead><tbody>" +
           rows + "</tbody></table></div>"
-        : '<p class="muted">No classes yet. Create your first one above.</p>') +
-    "</section>");
-
+        : '<p class="muted">No classes yet. Create your first one below.</p>') +
+    addSectionHtml(editing ? "Edit class" : "Create a class",
+      classFormHtml(editing, types, instructors, isAdmin), !!editing || !classes.length));
   bindForm(document.getElementById("class-form"), async function (form) {
     const body = classFormBody(form);
     if (editing) {
@@ -2867,13 +2880,18 @@ async function viewClassDetail(params, query, seq) {
       "<dt>Status</dt><dd>" + statusBadge(cls.status) + " " +
         esc(cls.visibility || "") + "</dd>" +
     "</dl></section>" +
-    '<div class="grid cols-2">' +
-    '<section class="card"><h2>Add student manually</h2>' +
+        listSectionHtml("Roster", enrollments.length,
+      enrollments.length
+        ? '<div class="table-wrap"><table><thead><tr><th>Name</th><th>Email</th><th>Phone</th>' +
+          "<th>Status</th><th>Joined</th><th></th></tr></thead><tbody>" + rows + "</tbody></table></div>"
+        : '<p class="muted">Nobody has joined yet. Add a student below.</p>') +
+        '<div class="grid cols-2">' +
+    addSectionHtml("Add student manually",
       '<form id="add-enrollment-form" novalidate><div class="alert" role="alert"></div>' +
       fieldHtml("Full name *", inputHtml("name", "text", "", " required")) +
       fieldHtml("Email", inputHtml("email", "email")) +
       fieldHtml("Phone", inputHtml("phone", "tel")) +
-      '<button type="submit" class="btn">Add to roster</button></form></section>' +
+      '<button type="submit" class="btn">Add to roster</button></form>', !enrollments.length) +
     '<section class="card"><h2>Issue certificates from roster</h2>' +
       '<p class="muted small">Issues to every confirmed enrollment with a student ' +
       "record." + (isAdmin ? " No tokens are used for admin issuing." :
@@ -2885,14 +2903,7 @@ async function viewClassDetail(params, query, seq) {
       fieldHtml("Issue date", inputHtml("issue_date", "date", todayISO())) +
       '<button type="submit" class="btn">Issue to confirmed roster</button></form>' +
       '<div id="issue-roster-result" style="margin-top:1rem"></div></section>' +
-    "</div>" +
-    '<section class="card"><h2>Roster (' + esc(enrollments.length) + ")</h2>" +
-      (enrollments.length
-        ? '<div class="table-wrap"><table><thead><tr><th>Name</th><th>Email</th><th>Phone</th>' +
-          "<th>Status</th><th>Joined</th><th></th></tr></thead><tbody>" + rows + "</tbody></table></div>"
-        : '<p class="muted">Nobody has joined yet.</p>') +
-    "</section>");
-
+    "</div>");
   bindForm(document.getElementById("add-enrollment-form"), async function (form) {
     await api("/api/classes/" + encodeURIComponent(id) + "/enrollments",
       { method: "POST", body: collect(form) });
@@ -2970,7 +2981,7 @@ async function viewJobs(params, query, seq) {
   }).join("");
 
   const adminForm = isAdmin
-    ? '<section class="card"><h2>' + (editing ? "Edit job" : "Post a job") + "</h2>" +
+    ? addSectionHtml(editing ? "Edit job" : "Post a job",
       '<form id="job-form" novalidate><div class="alert" role="alert"></div>' +
       '<div class="form-grid">' +
         fieldHtml("Title *", inputHtml("title", "text", editing ? editing.title : "", " required")) +
@@ -2990,13 +3001,16 @@ async function viewJobs(params, query, seq) {
       '<div class="btn-row"><button type="submit" class="btn">' +
         (editing ? "Save job" : "Post job") + "</button>" +
         (editing ? '<a class="btn ghost" href="#/jobs">Cancel edit</a>' : "") +
-      "</div></form></section>"
+      "</div></form>", !!editing || !jobs.length)
     : "";
 
-  setView(pageHead(isAdmin ? "Jobs" : "Open jobs") + adminForm +
+  setView(pageHead(isAdmin ? "Jobs" : "Open jobs") +
+    '<h2 class="list-heading">' + (isAdmin ? "Jobs" : "Open jobs") +
+      ' <span class="count-pill">' + esc(jobs.length) + "</span></h2>" +
     (jobs.length ? jobCards
-      : emptyHtml("No jobs", isAdmin ? "Post the first job above."
-          : "No open jobs right now. Check back soon.")));
+      : emptyHtml("No jobs", isAdmin ? "Post the first job below."
+          : "No open jobs right now. Check back soon.")) +
+    adminForm);
 
   if (isAdmin) {
     bindForm(document.getElementById("job-form"), async function (form) {
