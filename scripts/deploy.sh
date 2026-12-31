@@ -10,6 +10,9 @@
 #   CLOUDFLARE_API_TOKEN   Cloudflare API token (Workers + D1 + R2 edit)
 #   CLOUDFLARE_ACCOUNT_ID  Cloudflare account ID
 #   SETUP_CODE             one-time code for creating the first admin
+#
+# Everything here runs on free tiers: GitHub Actions + GitHub Pages,
+# Cloudflare Workers free plan, D1 free tier, R2 free tier.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
