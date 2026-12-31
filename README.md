@@ -51,7 +51,29 @@ GitHub Pages (this repo, docs/ folder)               Cloudflare (free tier is fi
   suspended/pending users are blocked, every API route checks permissions,
   proof files are private (admin-only download), no secrets in the code.
 
-## Deploy — step by step
+## Deploy — it runs itself (recommended)
+
+GitHub Actions deploys everything on every push to `main`: it creates the
+Cloudflare database and proof bucket if needed, applies the schema, sets the
+setup code, deploys the Worker, writes the live API address into
+`docs/config.js`, and enables GitHub Pages from `docs/`.
+
+One-time setup — add three repository secrets in GitHub under
+**Settings → Secrets and variables → Actions → New repository secret**:
+
+1. `CLOUDFLARE_API_TOKEN` — create at dash.cloudflare.com/profile/api-tokens
+   (Create Token → Custom token) with account permissions:
+   Workers Scripts: Edit, D1: Edit, Workers R2 Storage: Edit,
+   Account Settings: Read.
+2. `CLOUDFLARE_ACCOUNT_ID` — shown in the Cloudflare dashboard
+   (Workers & Pages overview, or in the dashboard URL).
+3. `SETUP_CODE` — a code you invent; you will type it once at
+   `https://app.firstlifesavers.com/#/setup` to create your admin account.
+
+Then push any change (or Actions → Deploy portal → Run workflow) and watch
+it deploy. The manual steps below remain as a fallback.
+
+## Deploy — manual step by step (fallback)
 
 ### Part 1: Cloudflare backend (about 15 minutes)
 
