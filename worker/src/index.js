@@ -1135,20 +1135,12 @@ async function handleLogin(env, body) {
   if (user.status === 'suspended') fail(403, 'Your account is suspended');
   if (user.status === 'rejected') fail(403, 'Your account was not approved');
   if (user.status !== 'active') fail(403, 'Your account is not active');
-  // Two separate logins: instructor login is for instructors/admin,
-  // "See my certificates" login is for students. The old combined login
-  // (no login_type) still works for compatibility.
-  const loginType = str(body.login_type);
-  if (loginType === 'instructor' && user.role === 'student') {
-    fail(403,
-      'This is the instructor login. Students sign in at ' +
-      '"See my certificates" to view and download their certificates.');
-  }
-  if (loginType === 'student' && user.role !== 'student') {
-    fail(403,
-      'This is the student "See my certificates" login. Instructors ' +
-      'sign in at the instructor login.');
-  }
+  // One login behind both doors (Abe, 2026-12-31): the instructor
+  // login form and the "See my certificates" form both accept any
+  // valid account. The frontend lands each person by role
+  // (instructor/admin -> dashboard, student -> their certificates).
+  // login_type is accepted for compatibility and ignored; API role
+  // enforcement for data/actions is unchanged.
   await enrichUser(env, user);
   if (isInstructor(user)) await checkInstructorCertExpiring(env);
   const token = await createSession(env, user.id);

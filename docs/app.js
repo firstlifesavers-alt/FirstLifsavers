@@ -1106,7 +1106,9 @@ function viewInstructorLogin() {
     data.login_type = "instructor";
     const res = await api("/api/auth/login", { method: "POST", body: data, auth: false });
     saveSession(res.token, res.user);
-    flash("Welcome back, " + res.user.name + ".");
+    flash(res.user.role === "student"
+      ? "Here are your certificates, " + res.user.name + "."
+      : "Welcome back, " + res.user.name + ".");
     location.hash = "#/dashboard";
     route();
   });
@@ -1146,7 +1148,9 @@ function viewStudentLogin(params, query) {
     data.login_type = "student";
     const res = await api("/api/auth/login", { method: "POST", body: data, auth: false });
     saveSession(res.token, res.user);
-    flash("Here are your certificates, " + res.user.name + ".");
+    flash(res.user.role === "student"
+      ? "Here are your certificates, " + res.user.name + "."
+      : "Welcome back, " + res.user.name + ".");
     location.hash = "#/dashboard";
     route();
   });

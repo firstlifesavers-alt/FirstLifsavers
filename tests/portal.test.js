@@ -2300,7 +2300,7 @@ test('gmail email: payload shape, secret, success/failure, queue unconfigured', 
   }
 });
 
-test('separate logins: role rejection both ways, old login still works', async () => {
+test('one login behind both doors: any account, lands by role', async () => {
   const env = makeEnv();
   const admin = await setupAdmin(env);
   const inst = await makeInstructor(env, admin.token, 'sep-inst@example.com');
@@ -2318,12 +2318,14 @@ test('separate logins: role rejection both ways, old login still works', async (
   const emails = await req(env, 'GET', '/api/admin/emails', { token: admin.token });
   assert.ok(emails.json.items.some((e) => e.to_email === 'sep-stu@example.com'));
 
-  // Instructor credentials at student login -> directed to instructor login.
-  const wrongDoor1 = await req(env, 'POST', '/api/auth/login', {
+  // Instructor credentials at "See my certificates" login: works,
+  // lands on the instructor dashboard (role in response drives it).
+  const instAtStudent = await req(env, 'POST', '/api/auth/login', {
     body: { email: 'sep-inst@example.com', password: 'instpass1', login_type: 'student' },
   });
-  assert.equal(wrongDoor1.status, 403);
-  assert.match(wrongDoor1.json.error, /instructor login/i);
+  assert.equal(instAtStudent.status, 200, JSON.stringify(instAtStudent.json));
+  assert.equal(instAtStudent.json.user.role, 'instructor');
+  assert.ok(instAtStudent.json.token);
 
   // Claim the student account using a fresh claim request token in email.
   await req(env, 'POST', '/api/auth/student-claim-request',
@@ -2337,12 +2339,20 @@ test('separate logins: role rejection both ways, old login still works', async (
   assert.equal(claim.status, 200, JSON.stringify(claim.json));
   assert.equal(claim.json.user.role, 'student');
 
-  // Student credentials at instructor login -> directed to See my certificates.
-  const wrongDoor2 = await req(env, 'POST', '/api/auth/login', {
+  // Student credentials at instructor login: works, lands on
+  // See my certificates (student dashboard).
+  const stuAtInstructor = await req(env, 'POST', '/api/auth/login', {
     body: { email: 'sep-stu@example.com', password: 'studentpass1', login_type: 'instructor' },
   });
-  assert.equal(wrongDoor2.status, 403);
-  assert.match(wrongDoor2.json.error, /See my certificates/);
+  assert.equal(stuAtInstructor.status, 200, JSON.stringify(stuAtInstructor.json));
+  assert.equal(stuAtInstructor.json.user.role, 'student');
+  // Wrong password still rejected at either door.
+  for (const login_type of ['student', 'instructor']) {
+    const bad = await req(env, 'POST', '/api/auth/login', {
+      body: { email: 'sep-inst@example.com', password: 'wrongpass', login_type },
+    });
+    assert.equal(bad.status, 401);
+  }
 
   // Correct doors + legacy combined login.
   const stuLogin = await req(env, 'POST', '/api/auth/login', {
