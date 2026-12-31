@@ -2570,3 +2570,284 @@ test('separate login + one-row header + design/approvals screens (markup)', () =
     assert.ok(codeGs.includes(marker), `Code.gs missing ${marker}`);
   }
 });
+
+test('First LifeSavers is its own organization with stages (BLS -> Heartsaver)', async () => {
+  const env = makeEnv();
+  const admin = await setupAdmin(env);
+  const orgs = await req(env, 'GET', '/api/organizations?all=1',
+    { token: admin.token });
+  const fls = orgs.json.items.find((o) => o.name === 'First LifeSavers');
+  assert.ok(fls, 'First LifeSavers organization seeded');
+  const held = fls.certificate_types.map((t) => t.code).sort();
+  assert.deepEqual(held, ['BLS', 'CPR-AED', 'FIRST-AID', 'HEARTSAVER'],
+    'FLS default certificates admin can edit');
+  const bls = await typeId(env, 'BLS');
+  const heartsaver = await typeId(env, 'HEARTSAVER');
+  assert.ok(fls.implications.some((r) => r.from_certificate_type_id === bls
+    && r.to_certificate_type_id === heartsaver),
+  'seeded FLS stage rule BLS -> Heartsaver');
+
+  // Instructor qualified for BLS under First LifeSavers can issue
+  // Heartsaver through First LifeSavers (stage rule), shown as included.
+  const inst = await makeInstructor(env, admin.token, 'fls-inst@example.com');
+  await req(env, 'PATCH', `/api/admin/instructors/${inst.id}`, {
+    token: admin.token, body: { certificate_mode: 'free' },
+  });
+  const assign = await req(env, 'POST', '/api/admin/qualifications', {
+    token: admin.token,
+    body: {
+      instructor_id: inst.id, certificate_type_id: bls,
+      organization_id: fls.id,
+    },
+  });
+  assert.equal(assign.status, 201, JSON.stringify(assign.json));
+  assert.equal(assign.json.item.organization, 'First LifeSavers');
+
+  const issued = await req(env, 'POST', '/api/certificates', {
+    token: inst.token,
+    body: {
+      new_student: { name: 'Stage Student', email: 'stage@example.com' },
+      certificate_type_id: heartsaver,
+      organization: 'First LifeSavers',
+    },
+  });
+  assert.equal(issued.status, 201, JSON.stringify(issued.json));
+  assert.equal(issued.json.item.organization, 'First LifeSavers');
+  assert.equal(issued.json.item.type_name, 'Heartsaver');
+
+  // Public page shows "Heartsaver · First LifeSavers (included with BLS)".
+  await req(env, 'PATCH', '/api/admin/settings', {
+    token: admin.token, body: { public_instructors_published: true },
+  });
+  const pub = await req(env, 'GET', '/api/public/instructors');
+  const listed = pub.json.items.find((i) => i.id === inst.id);
+  assert.ok(listed, 'instructor listed with id');
+  assert.ok(listed.qualifications.some((q) => q.type_name === 'Heartsaver'
+    && q.organization === 'First LifeSavers' && q.implied
+    && q.included_with === 'BLS'), 'implied Heartsaver under FLS shown');
+
+  // Admin can edit which certificates First LifeSavers holds; removing
+  // Heartsaver breaks the stage (implied qualification disappears).
+  const withoutHeartsaver = fls.certificate_type_ids
+    .filter((id) => id !== heartsaver);
+  const patched = await req(env, 'PATCH',
+    `/api/admin/organizations/${fls.id}`, {
+      token: admin.token,
+      body: { certificate_type_ids: withoutHeartsaver },
+    });
+  assert.equal(patched.status, 200);
+  const blocked = await req(env, 'POST', '/api/certificates', {
+    token: inst.token,
+    body: {
+      new_student: { name: 'Stage Two', email: 'stage2@example.com' },
+      certificate_type_id: heartsaver,
+      organization: 'First LifeSavers',
+    },
+  });
+  assert.equal(blocked.status, 403,
+    'stage gone when FLS no longer holds Heartsaver');
+
+  // Instructor certificate wording: teach through First LifeSavers only.
+  const appJs = readFileSync(new URL('../docs/app.js', import.meta.url), 'utf8');
+  for (const marker of [
+    'authorized to teach through',
+    'First LifeSavers holds its own certificates',
+    'not a certification from the AHA, the Red Cross',
+    'Our own certificates',
+    'Included qualifications (stages)',
+  ]) {
+    assert.ok(appJs.includes(marker), `missing wording: ${marker}`);
+  }
+});
+
+test('public instructor feedback: pending, approve shows, hide, delete, guards', async () => {
+  const env = makeEnv();
+  const admin = await setupAdmin(env);
+  const inst = await makeInstructor(env, admin.token, 'fb-inst@example.com');
+
+  // Page unpublished: feedback closed.
+  let r = await req(env, 'POST',
+    `/api/public/instructors/${inst.id}/feedback`,
+    { body: { body: 'Great class!', rating: 5 } });
+  assert.equal(r.status, 404);
+
+  await req(env, 'PATCH', '/api/admin/settings', {
+    token: admin.token, body: { public_instructors_published: true },
+  });
+
+  // Validation.
+  r = await req(env, 'POST', `/api/public/instructors/${inst.id}/feedback`,
+    { body: { body: 'x' } });
+  assert.equal(r.status, 400);
+  r = await req(env, 'POST', `/api/public/instructors/${inst.id}/feedback`,
+    { body: { body: 'Great class!', rating: 9 } });
+  assert.equal(r.status, 400);
+  r = await req(env, 'POST', `/api/public/instructors/${inst.id}/feedback`,
+    { body: { body: 'Great class!', author_email: 'not-an-email' } });
+  assert.equal(r.status, 400);
+  r = await req(env, 'POST', '/api/public/instructors/99999/feedback',
+    { body: { body: 'Great class!' } });
+  assert.equal(r.status, 404);
+
+  // Honeypot: pretend success, store nothing.
+  r = await req(env, 'POST', `/api/public/instructors/${inst.id}/feedback`,
+    { body: { body: 'Spam spam spam', website: 'http://spam.example' } });
+  assert.equal(r.status, 201);
+  let adminList = await req(env, 'GET',
+    '/api/admin/instructor-feedback?status=all', { token: admin.token });
+  assert.equal(adminList.json.items.length, 0, 'honeypot stored nothing');
+
+  // Real submission: pending, NOT public, admin notified.
+  r = await req(env, 'POST', `/api/public/instructors/${inst.id}/feedback`, {
+    body: {
+      author_name: 'Happy Student', author_email: 'happy@example.com',
+      rating: 5, body: 'Excellent instructor, very clear!',
+    },
+    headers: { 'CF-Connecting-IP': '203.0.113.10' },
+  });
+  assert.equal(r.status, 201, JSON.stringify(r.json));
+  assert.equal(r.json.status, 'pending');
+  const feedbackId = r.json.id;
+  let pub = await req(env, 'GET', '/api/public/instructors');
+  let listed = pub.json.items.find((i) => i.id === inst.id);
+  assert.equal(listed.feedback_count, 0, 'pending feedback not public');
+  const notifs = await req(env, 'GET', '/api/notifications/unread-count',
+    { token: admin.token });
+  assert.equal(notifs.json.pending_instructor_feedback, 1);
+
+  // Non-admin cannot moderate or list.
+  r = await req(env, 'GET', '/api/admin/instructor-feedback',
+    { token: inst.token });
+  assert.equal(r.status, 403);
+  r = await req(env, 'PATCH', `/api/admin/instructor-feedback/${feedbackId}`,
+    { token: inst.token, body: { status: 'approved' } });
+  assert.equal(r.status, 403, 'instructor cannot approve own feedback');
+
+  // Admin approves: shows publicly, email never exposed.
+  r = await req(env, 'PATCH', `/api/admin/instructor-feedback/${feedbackId}`,
+    { token: admin.token, body: { status: 'approved' } });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.item.status, 'approved');
+  pub = await req(env, 'GET', '/api/public/instructors');
+  listed = pub.json.items.find((i) => i.id === inst.id);
+  assert.equal(listed.feedback_count, 1);
+  assert.equal(listed.average_rating, 5);
+  assert.equal(listed.feedback[0].author_name, 'Happy Student');
+  assert.equal(listed.feedback[0].body, 'Excellent instructor, very clear!');
+  assert.ok(!JSON.stringify(listed).includes('happy@example.com'),
+    'author email never public');
+
+  // Admin hides: gone from public page, still in admin hidden tab.
+  r = await req(env, 'PATCH', `/api/admin/instructor-feedback/${feedbackId}`,
+    { token: admin.token, body: { status: 'hidden' } });
+  assert.equal(r.status, 200);
+  pub = await req(env, 'GET', '/api/public/instructors');
+  listed = pub.json.items.find((i) => i.id === inst.id);
+  assert.equal(listed.feedback_count, 0, 'hidden feedback not public');
+  adminList = await req(env, 'GET',
+    '/api/admin/instructor-feedback?status=hidden', { token: admin.token });
+  assert.equal(adminList.json.items.length, 1);
+  assert.equal(adminList.json.counts.hidden, 1);
+  assert.equal(adminList.json.items[0].author_email, 'happy@example.com',
+    'admin sees email for follow-up');
+
+  // Delete.
+  r = await req(env, 'DELETE', `/api/admin/instructor-feedback/${feedbackId}`,
+    { token: admin.token });
+  assert.equal(r.status, 200);
+  adminList = await req(env, 'GET',
+    '/api/admin/instructor-feedback?status=all', { token: admin.token });
+  assert.equal(adminList.json.items.length, 0);
+
+  // Rate limit: 5 per hour per IP/email, 6th blocked.
+  for (let i = 0; i < 5; i++) {
+    const ok = await req(env, 'POST',
+      `/api/public/instructors/${inst.id}/feedback`, {
+        body: { body: `Feedback number ${i} here` },
+        headers: { 'CF-Connecting-IP': '203.0.113.99' },
+      });
+    assert.equal(ok.status, 201, `submission ${i}`);
+  }
+  r = await req(env, 'POST', `/api/public/instructors/${inst.id}/feedback`, {
+    body: { body: 'One too many feedback' },
+    headers: { 'CF-Connecting-IP': '203.0.113.99' },
+  });
+  assert.equal(r.status, 429, 'rate limited');
+});
+
+test('certificate downloads: sizes, filenames, PDF page size (unit)', async () => {
+  const { createRequire } = await import('node:module');
+  const require = createRequire(import.meta.url);
+  const CertDownload = require('../docs/cert-download.js');
+
+  assert.equal(CertDownload.SPECS.letter.pxW, 3300);
+  assert.equal(CertDownload.SPECS.letter.pxH, 2550);
+  assert.equal(CertDownload.SPECS.letter.ptW, 792); // 11in
+  assert.equal(CertDownload.SPECS.letter.ptH, 612); // 8.5in
+  assert.equal(CertDownload.SPECS.card.pxW, 1050);
+  assert.equal(CertDownload.SPECS.card.pxH, 600);
+  assert.equal(CertDownload.SPECS.card.ptW, 252); // 3.5in
+  assert.equal(CertDownload.SPECS.card.ptH, 144); // 2in
+
+  const data = { name: 'Yaakov Cohen', serial: 'FLS-2026-ABC123' };
+  assert.equal(CertDownload.filenameFor(data, 'letter', 'pdf'),
+    'yaakov-cohen-fls-2026-abc123-letter.pdf');
+  assert.equal(CertDownload.filenameFor(data, 'card', 'png'),
+    'yaakov-cohen-fls-2026-abc123-business-card.png');
+
+  // Minimal fake JPEG bytes; PDF must carry exact MediaBox + image dims.
+  const fakeJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 0xff, 0xd9]);
+  const letterPdf = Buffer.from(CertDownload.buildPdfFromJpeg(
+    fakeJpeg, 3300, 2550, 792, 612)).toString('latin1');
+  assert.ok(letterPdf.startsWith('%PDF-1.4'));
+  assert.ok(letterPdf.includes('/MediaBox [0 0 792 612]'));
+  assert.ok(letterPdf.includes('/Width 3300 /Height 2550'));
+  assert.ok(letterPdf.includes('/Filter /DCTDecode'));
+  assert.ok(letterPdf.includes('%%EOF'));
+  const cardPdf = Buffer.from(CertDownload.buildPdfFromJpeg(
+    fakeJpeg, 1050, 600, 252, 144)).toString('latin1');
+  assert.ok(cardPdf.includes('/MediaBox [0 0 252 144]'));
+  assert.ok(cardPdf.includes('/Width 1050 /Height 600'));
+});
+
+test('classes login always visible + downloads + feedback UI (markup)', () => {
+  const classesHtml = readFileSync(
+    new URL('../docs/classes.html', import.meta.url), 'utf8');
+  const instructorsHtml = readFileSync(
+    new URL('../docs/instructors.html', import.meta.url), 'utf8');
+  for (const html of [classesHtml, instructorsHtml]) {
+    assert.ok(html.includes('index.html#/student-login'),
+      'See my certificates login in header');
+    assert.ok(html.includes('index.html#/instructor-login'),
+      'Instructor login in header');
+    assert.ok(html.includes('public-header.js'),
+      'logged-in header state script included');
+  }
+  const publicHeader = readFileSync(
+    new URL('../docs/public-header.js', import.meta.url), 'utf8');
+  for (const marker of ['Open portal', 'My certificates', 'Log out',
+    'fls_portal_token', '/api/auth/me', '/api/auth/logout']) {
+    assert.ok(publicHeader.includes(marker),
+      `public-header missing ${marker}`);
+  }
+  const instructorsJs = readFileSync(
+    new URL('../docs/instructors.js', import.meta.url), 'utf8');
+  for (const marker of ['Send feedback', 'data-feedback-form',
+    '/feedback', 'feedbackHtml', 'wireFeedback', 'hp-field']) {
+    assert.ok(instructorsJs.includes(marker),
+      `instructors.js missing ${marker}`);
+  }
+  const appJs = readFileSync(new URL('../docs/app.js', import.meta.url), 'utf8');
+  for (const marker of [
+    'viewAdminInstructorFeedback', 'Instructor feedback',
+    'data-feedback-badge', 'certDownloadMenuHtml', 'wireCertDownloads',
+    'Letter PDF', 'Letter image', 'Business card PDF',
+    'Business card image', 'studentCertDownloadData',
+    'instructorCertDownloadData', 'Download certificate',
+  ]) {
+    assert.ok(appJs.includes(marker), `app.js missing ${marker}`);
+  }
+  const indexHtml = readFileSync(
+    new URL('../docs/index.html', import.meta.url), 'utf8');
+  assert.ok(indexHtml.includes('cert-download.js'));
+});

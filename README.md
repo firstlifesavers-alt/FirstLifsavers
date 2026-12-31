@@ -218,6 +218,15 @@ Exact email wording will be finalized in the next build.
   The student gets an email (once email is set up) and can use
   "See my certificates".
 - **Renewals:** My certificates → filter Expiring 30/60/90 days → Renew.
+- **Download a certificate:** open it → Download certificate → Letter
+  (8.5 × 11) or Business card (3.5 × 2), PDF or image.
+- **First LifeSavers certificates:** First LifeSavers holds its own
+  certificates like the Red Cross/AHA hold theirs. Admin → Organizations
+  → First LifeSavers card: tick which certificates First LifeSavers holds
+  and set its stages (e.g. BLS also qualifies for Heartsaver).
+- **Instructor feedback:** visitors send feedback from the public
+  instructors page; it shows only after approval in
+  Admin → Instructor feedback (approve / hide / delete).
 - **Public class:** My classes → New class → Visibility: Public. It appears on
   `classes.html` with your/the instructor's name; joins land in that
   instructor's class roster (admin sees all).
@@ -241,7 +250,7 @@ Exact email wording will be finalized in the next build.
 ## For developers
 
 - `API-CONTRACT.md` — the exact API both sides were built to.
-- `tests/portal.test.js` — 27 automated tests (real schema on SQLite, fake
+- `tests/portal.test.js` — 50 automated tests (real schema on SQLite, fake
   D1): run `node --test "tests/*.test.js"` from the project root.
 - Local dev: `cd worker && cp .dev.vars.example .dev.vars && wrangler dev`,
   point `docs/config.js` at `http://localhost:8787`, serve `docs/`

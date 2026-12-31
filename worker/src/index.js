@@ -1829,10 +1829,14 @@ async function handlePublicInstructors(env) {
         AND COALESCE(x.show_on_public_page, 1) = 1
       ORDER BY u.name`);
   const quals = await qualificationsSummary(env, rows.map((r) => r.id), true);
+  const feedback = await approvedFeedbackFor(env, rows.map((r) => r.id));
   return [200, {
     published: true,
     items: rows.map((r) => {
+      const approved = feedback.get(r.id) || [];
+      const rated = approved.filter((f) => f.rating);
       const item = {
+        id: r.id,
         name: r.name,
         role: r.role,
         gender: r.gender || null,
@@ -1842,11 +1846,182 @@ async function handlePublicInstructors(env) {
           && (r.avatar_privacy || 'instructors') === 'public'
           ? `/api/users/${r.id}/avatar?v=${encodeURIComponent(r.avatar_updated_at || '')}`
           : null,
+        // Only admin-approved feedback is ever exposed publicly.
+        feedback: approved,
+        feedback_count: approved.length,
+        average_rating: rated.length
+          ? Math.round((rated.reduce((a, f) => a + f.rating, 0) / rated.length) * 10) / 10
+          : null,
       };
       if (showPhone && r.phone) item.phone = r.phone;
       return item;
     }),
   }];
+}
+
+
+// ------------------------------------------------- instructor feedback
+// Visitors on the published instructors page can send feedback about an
+// instructor. It starts 'pending' and is NOT shown anywhere public; an
+// admin approves it (shown on the public page) or hides it.
+
+async function approvedFeedbackFor(env, instructorIds) {
+  const map = new Map();
+  if (!instructorIds.length) return map;
+  const placeholders = instructorIds.map(() => '?').join(',');
+  const rows = await all(env,
+    `SELECT id, instructor_id, author_name, rating, body, created_at
+       FROM instructor_feedback
+      WHERE instructor_id IN (${placeholders}) AND status = 'approved'
+      ORDER BY created_at DESC, id DESC LIMIT 500`, ...instructorIds);
+  for (const r of rows) {
+    if (!map.has(r.instructor_id)) map.set(r.instructor_id, []);
+    map.get(r.instructor_id).push({
+      id: r.id,
+      author_name: r.author_name || 'Anonymous',
+      rating: r.rating || null,
+      body: r.body,
+      created_at: r.created_at,
+    });
+  }
+  return map;
+}
+
+function feedbackShape(r) {
+  return {
+    id: r.id,
+    instructor_id: r.instructor_id,
+    instructor_name: r.instructor_name || null,
+    author_name: r.author_name || null,
+    author_email: r.author_email || null,
+    rating: r.rating || null,
+    body: r.body,
+    status: r.status,
+    created_at: r.created_at,
+    updated_at: r.updated_at,
+    decided_at: r.decided_at || null,
+  };
+}
+
+async function handleSubmitInstructorFeedback(env, request, instructorId, body) {
+  const published = (await getSetting(env, 'public_instructors_published', '0')) === '1';
+  if (!published) {
+    fail(404, 'The instructors page is not published, so feedback is closed.');
+  }
+  const instructor = await one(env,
+    `${USER_SELECT}
+      WHERE u.id = ? AND u.role IN ('instructor', 'admin')
+        AND u.status = 'active' AND COALESCE(x.show_on_public_page, 1) = 1`,
+    instructorId);
+  if (!instructor) fail(404, 'Instructor not found on the public page');
+
+  // Honeypot: real visitors never fill the hidden "website" field.
+  // Pretend success, store nothing.
+  if (str(body.website)) {
+    return [201, { ok: true, status: 'pending',
+      message: 'Thank you — your feedback was sent for admin review.' }];
+  }
+
+  const text = str(body.body);
+  if (!text || text.length < 3) fail(400, 'Please write a little feedback first.');
+  if (text.length > 1000) fail(400, 'Feedback must be 1000 characters or less.');
+  const authorName = str(body.author_name);
+  if (authorName && authorName.length > 80) {
+    fail(400, 'Name must be 80 characters or less.');
+  }
+  let authorEmail = null;
+  if (str(body.author_email)) authorEmail = validEmail(str(body.author_email));
+  let rating = null;
+  if (body.rating !== undefined && body.rating !== null && body.rating !== '') {
+    rating = intOrNull(body.rating);
+    if (!rating || rating < 1 || rating > 5) {
+      fail(400, 'Rating must be between 1 and 5 stars.');
+    }
+  }
+
+  // Rate limit: max 5 feedback submissions per hour per IP/email.
+  const ip = request.headers.get('CF-Connecting-IP')
+    || (request.headers.get('X-Forwarded-For') || '').split(',')[0].trim()
+    || 'unknown';
+  const submitterKey = await sha256Hex(`${ip}|${authorEmail || ''}`);
+  const since = new Date(Date.now() - 3600000).toISOString();
+  const recent = await one(env,
+    `SELECT COUNT(*) AS n FROM instructor_feedback
+      WHERE submitter_key = ? AND created_at >= ?`, submitterKey, since);
+  if (recent && recent.n >= 5) {
+    fail(429, 'Too much feedback sent — please try again in an hour.');
+  }
+
+  const ts = nowIso();
+  const res = await run(env,
+    `INSERT INTO instructor_feedback
+       (instructor_id, author_name, author_email, rating, body, status,
+        submitter_key, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+    instructorId, authorName, authorEmail, rating, text, submitterKey, ts, ts);
+
+  await notifyAdmins(env, 'instructor_feedback',
+    `New feedback for ${instructor.name}`,
+    'Feedback from the public instructors page is waiting for your approval.',
+    '#/admin/instructor-feedback');
+  if (env.ADMIN_EMAIL) {
+    await queueEmail(env, env.ADMIN_EMAIL,
+      `New instructor feedback to review: ${instructor.name}`,
+      `Someone sent feedback about ${instructor.name} on the public ` +
+      'instructors page. It is pending and not shown publicly. ' +
+      `Review it in the portal: ${env.PORTAL_URL || ''}/#/admin/instructor-feedback`);
+  }
+  return [201, {
+    ok: true, id: lastIdOf(res), status: 'pending',
+    message: 'Thank you — your feedback was sent for admin review. ' +
+      'It will appear on this page once an admin approves it.',
+  }];
+}
+
+async function handleAdminListFeedback(env, url) {
+  const status = str(url.searchParams.get('status')) || 'pending';
+  const where = ['pending', 'approved', 'hidden'].includes(status)
+    ? 'WHERE f.status = ?' : '';
+  const rows = await all(env,
+    `SELECT f.*, u.name AS instructor_name
+       FROM instructor_feedback f
+       JOIN users u ON u.id = f.instructor_id
+       ${where}
+      ORDER BY f.created_at DESC, f.id DESC LIMIT 500`,
+    ...(['pending', 'approved', 'hidden'].includes(status) ? [status] : []));
+  const counts = { pending: 0, approved: 0, hidden: 0 };
+  for (const r of await all(env,
+    'SELECT status, COUNT(*) AS n FROM instructor_feedback GROUP BY status')) {
+    if (counts[r.status] !== undefined) counts[r.status] = r.n;
+  }
+  return [200, { items: rows.map(feedbackShape), counts }];
+}
+
+async function handleAdminUpdateFeedback(env, actor, id, body) {
+  const status = str(body.status);
+  if (!['pending', 'approved', 'hidden'].includes(status)) {
+    fail(400, 'status must be pending, approved, or hidden');
+  }
+  const existing = await one(env,
+    'SELECT * FROM instructor_feedback WHERE id = ?', id);
+  if (!existing) fail(404, 'Feedback not found');
+  const ts = nowIso();
+  await run(env,
+    `UPDATE instructor_feedback
+        SET status = ?, updated_at = ?, decided_by = ?, decided_at = ?
+      WHERE id = ?`, status, ts, actor.id, ts, id);
+  const row = await one(env,
+    `SELECT f.*, u.name AS instructor_name FROM instructor_feedback f
+       JOIN users u ON u.id = f.instructor_id WHERE f.id = ?`, id);
+  return [200, { item: feedbackShape(row) }];
+}
+
+async function handleAdminDeleteFeedback(env, id) {
+  const existing = await one(env,
+    'SELECT id FROM instructor_feedback WHERE id = ?', id);
+  if (!existing) fail(404, 'Feedback not found');
+  await run(env, 'DELETE FROM instructor_feedback WHERE id = ?', id);
+  return [200, { ok: true }];
 }
 
 // ------------------------------------------------------------- qualifications
@@ -3284,14 +3459,19 @@ async function handleNotificationsUnreadCount(env, user) {
     `SELECT COUNT(*) AS n FROM user_notifications
       WHERE user_id = ? AND read_at IS NULL`, user.id);
   let pendingApprovals = 0;
+  let pendingFeedback = 0;
   if (user.role === 'admin') {
     const p = await one(env,
       "SELECT COUNT(*) AS n FROM certificate_approvals WHERE state = 'pending'");
     pendingApprovals = p ? p.n : 0;
+    const f = await one(env,
+      "SELECT COUNT(*) AS n FROM instructor_feedback WHERE status = 'pending'");
+    pendingFeedback = f ? f.n : 0;
   }
   return [200, {
     unread_count: row ? row.n : 0,
     pending_certificate_approvals: pendingApprovals,
+    pending_instructor_feedback: pendingFeedback,
   }];
 }
 
@@ -3961,6 +4141,12 @@ export async function handleRequest(request, env) {
     if (method === 'GET' && path === '/api/public/instructors') {
       return respond(await handlePublicInstructors(env));
     }
+    if (method === 'POST' && seg[0] === 'api' && seg[1] === 'public'
+        && seg[2] === 'instructors' && idAt(3) && seg[4] === 'feedback'
+        && seg.length === 5) {
+      return respond(await handleSubmitInstructorFeedback(
+        env, request, idAt(3), await readJsonBody(request)));
+    }
     if (method === 'GET' && seg[0] === 'api' && seg[1] === 'users'
         && idAt(2) && seg[3] === 'avatar' && seg.length === 4) {
       return await handleGetAvatar(env, request, idAt(2), cors);
@@ -4276,6 +4462,20 @@ export async function handleRequest(request, env) {
         && seg[2] === 'organizations' && idAt(3) && seg.length === 4) {
       requireRole(user, 'admin');
       return respond(await handleAdminPatchOrganization(env, idAt(3), body));
+    }
+    if (method === 'GET' && path === '/api/admin/instructor-feedback') {
+      requireRole(user, 'admin');
+      return respond(await handleAdminListFeedback(env, url));
+    }
+    if (method === 'PATCH' && seg[0] === 'api' && seg[1] === 'admin'
+        && seg[2] === 'instructor-feedback' && idAt(3) && seg.length === 4) {
+      requireRole(user, 'admin');
+      return respond(await handleAdminUpdateFeedback(env, user, idAt(3), body));
+    }
+    if (method === 'DELETE' && seg[0] === 'api' && seg[1] === 'admin'
+        && seg[2] === 'instructor-feedback' && idAt(3) && seg.length === 4) {
+      requireRole(user, 'admin');
+      return respond(await handleAdminDeleteFeedback(env, idAt(3)));
     }
     if (method === 'GET' && path === '/api/admin/settings') {
       requireRole(user, 'admin');

@@ -630,6 +630,7 @@ function navItemsFor(user) {
       { href: "#/admin/qualifications", label: "Qualification approvals", icon: "badge", group: "Admin" },
       { href: "#/admin/certificate-types", label: "Certificate types", icon: "sliders", group: "Admin" },
       { href: "#/admin/organizations", label: "Organizations", icon: "book", group: "Admin" },
+      { href: "#/admin/instructor-feedback", label: "Instructor feedback", icon: "chat", group: "Admin", feedbackBadge: true },
       { href: "#/jobs", label: "Jobs — post & assign", icon: "briefcase", group: "Admin" },
       { href: "#/admin/emails", label: "Email outbox", icon: "mail", group: "Admin" },
       { href: "#/account", label: "Account", icon: "user", group: "Account" },
@@ -691,6 +692,8 @@ function groupedNavHtml(user, currentPath, linkClass) {
             ? '<span class="nav-badge" data-chat-badge hidden></span>' : "") +
           (item.approvalBadge
             ? '<span class="nav-badge" data-approval-badge hidden></span>' : "") +
+          (item.feedbackBadge
+            ? '<span class="nav-badge" data-feedback-badge hidden></span>' : "") +
           "</a>";
       }).join("") + "</div>";
   }).join("");
@@ -963,6 +966,7 @@ const ROUTES = [
   { pattern: /^\/admin\/emails$/, handler: viewAdminEmails, roles: ["admin"] },
   { pattern: /^\/admin\/certificate-approvals$/, handler: viewAdminCertificateApprovals, roles: ["admin"] },
   { pattern: /^\/admin\/certificate-design$/, handler: viewAdminCertificateDesign, roles: ["admin"] },
+  { pattern: /^\/admin\/instructor-feedback$/, handler: viewAdminInstructorFeedback, roles: ["admin"] },
   { pattern: /^\/admin\/instructors\/([^/]+)\/instructor-certificate$/, handler: viewAdminInstructorCertificate, roles: ["admin"] },
   { pattern: /^\/my\/instructor-certificate$/, handler: viewMyInstructorCertificate, roles: ["instructor", "admin"] },
   // Instructor (+ admin where the API allows)
@@ -2254,13 +2258,22 @@ async function viewAdminOrganizations(params, query, seq) {
     const typeOptions = orgTypes.map(function (x) {
       return { value: x.id, label: x.name };
     });
+    const isFls = org.name === "First LifeSavers";
     return '<section class="card" data-search-item><h2>' + esc(org.display_name) +
+      (isFls ? ' <span class="badge red">Our own certificates</span>' : "") +
       (org.short_name && org.name !== org.short_name
         ? ' <span class="muted small">' + esc(org.name) + "</span>" : "") +
       (org.active ? "" : ' <span class="badge amber">Inactive</span>') + "</h2>" +
-      '<p class="muted small">Certificates this organization can give — ' +
-      "instructors can only be qualified for these under " +
-      esc(org.display_name) + ":</p>" + checks +
+      (isFls
+        ? '<p class="muted small"><strong>First LifeSavers holds its ' +
+          "own certificates</strong>, the same way the Red Cross and " +
+          "the AHA hold theirs. Tick the certificates First " +
+          "LifeSavers holds — instructors qualified under First " +
+          "LifeSavers teach and issue these through First " +
+          "LifeSavers.</p>"
+        : '<p class="muted small">Certificates this organization can give — ' +
+          "instructors can only be qualified for these under " +
+          esc(org.display_name) + ":</p>") + checks +
       '<div class="btn-row" style="margin-top:.8rem">' +
       '<button type="button" class="btn small" data-org-save="' + esc(org.id) +
         '">Save certificates</button>' +
@@ -2268,8 +2281,9 @@ async function viewAdminOrganizations(params, query, seq) {
         '" data-org-active="' + (org.active ? "1" : "0") + '">' +
         (org.active ? "Deactivate" : "Reactivate") + "</button>" +
       "</div>" +
-      '<h3 style="margin-top:1.2rem">Included qualifications</h3>' +
-      '<p class="muted small">Rules like “BLS also qualifies for Heartsaver”: ' +
+      '<h3 style="margin-top:1.2rem">Included qualifications (stages)</h3>' +
+      '<p class="muted small">The stages of this organization — rules ' +
+      'like “BLS also qualifies for Heartsaver”: ' +
       "an instructor qualified for the first certificate under " +
       esc(org.display_name) + " can also teach and issue the second, with no " +
       "separate qualification needed.</p>" +
@@ -2305,9 +2319,14 @@ async function viewAdminOrganizations(params, query, seq) {
     "each organization can give. When you assign what an instructor can teach, " +
     "the certificate dropdown only shows that organization's certificates " +
     "(for example BLS under the AHA, First Aid under the Red Cross). " +
-    "One instructor can teach for multiple organizations. Under each " +
-    "organization you can also set included qualifications — for example, " +
-    "BLS under the AHA also qualifies an instructor for Heartsaver.</p></section>");
+    "One instructor can teach for multiple organizations. " +
+    "<strong>First LifeSavers is one of these organizations</strong>: " +
+    "we hold our own certificates, the same way the Red Cross does. " +
+    "In the First LifeSavers card above, tick which certificates " +
+    "First LifeSavers holds and set its stages. Under each " +
+    "organization you can set included qualifications (stages) — " +
+    "for example, BLS under First LifeSavers (or under the AHA) " +
+    "also qualifies an instructor for Heartsaver.</p></section>");
   bindForm(document.getElementById("add-org-form"), async function (form) {
     await api("/api/admin/organizations", { method: "POST", body: collect(form) });
     flash("Organization added. Now select its certificates in its card above.");
@@ -3160,6 +3179,115 @@ function certificateHtml(cert) {
   "</div></div>";
 }
 
+
+/* ---------------- Certificate downloads (PDF / image) ------------------ */
+/* Letter 8.5x11 landscape or business-card 3.5x2, as PDF or PNG image,
+   generated in the browser by cert-download.js. Pending/rejected
+   certificates never reach this menu (viewCertificate blocks them). */
+
+function certDownloadMenuHtml() {
+  const options = [
+    ["letter", "pdf", "Letter PDF", "8.5 × 11 in"],
+    ["letter", "png", "Letter image", "8.5 × 11 in PNG"],
+    ["card", "pdf", "Business card PDF", "3.5 × 2 in"],
+    ["card", "png", "Business card image", "3.5 × 2 in PNG"],
+  ];
+  return '<section class="card no-print cert-download-card">' +
+    "<h2>Download certificate</h2>" +
+    '<p class="muted small">Full-size letter (8.5 × 11 in) or ' +
+      "wallet-size business card (3.5 × 2 in), as a PDF or an image.</p>" +
+    '<div class="cert-download-grid">' +
+    options.map(function (o) {
+      return '<button type="button" class="btn secondary cert-download-btn" ' +
+        'data-cert-download="' + o[0] + "-" + o[1] + '">' +
+        "<strong>" + o[2] + "</strong><span>" + o[3] + "</span></button>";
+    }).join("") +
+    "</div>" +
+    '<div class="btn-row" style="margin-top:.7rem">' +
+      '<button type="button" class="btn ghost" data-cert-print>' +
+        "Print instead</button></div>" +
+    "</section>";
+}
+
+function wireCertDownloads(container, data) {
+  if (!container) return;
+  container.querySelectorAll("[data-cert-download]").forEach(function (btn) {
+    btn.addEventListener("click", async function () {
+      const parts = btn.dataset.certDownload.split("-");
+      btn.disabled = true;
+      try {
+        await window.CertDownload.downloadCertificate(data, parts[0], parts[1]);
+        flash("Certificate downloaded (" + btn.textContent.trim() + ").");
+      } catch (err) {
+        window.alert(err.message || "Could not generate the download.");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  });
+  container.querySelectorAll("[data-cert-print]").forEach(function (btn) {
+    btn.addEventListener("click", function () { window.print(); });
+  });
+}
+
+function studentCertDownloadData(cert) {
+  return {
+    name: cert.student_name,
+    title: "Certificate of Completion",
+    cardTitle: "Certificate",
+    presented: "This is to certify that",
+    actionLines: ["has successfully completed the requirements for"],
+    typeLines: [cert.type_name],
+    orgLine: cert.organization ? "through " + cert.organization : "",
+    details: [
+      ["Issue date", fmtDate(cert.issue_date)],
+      ["Expiration date", fmtDate(cert.expiry_date)],
+      ["Instructor", cert.instructor_name || "First LifeSavers"],
+      ["Certificate no.", cert.serial || "—"],
+    ],
+    serial: cert.serial,
+    signatureName: cert.instructor_name || "",
+    signatureLabel: "Instructor signature",
+    stamp: cert.status === "revoked" ? "Revoked" : "",
+    filenameBase: (cert.student_name || "certificate") + "-" +
+      (cert.type_name || "") + "-" + (cert.serial || ""),
+  };
+}
+
+function instructorCertDownloadData(cert) {
+  const sorted = (cert.qualifications || []).slice().sort(function (a, b) {
+    const aFls = a.organization === "First LifeSavers" ? 0 : 1;
+    const bFls = b.organization === "First LifeSavers" ? 0 : 1;
+    return aFls - bFls;
+  });
+  return {
+    name: cert.instructor_name,
+    title: "Instructor Certificate",
+    cardTitle: "Instructor Certificate",
+    presented: "This is to certify that",
+    actionLines: ["is authorized to teach through First LifeSavers" +
+      (sorted.length ? ", approved to teach" : "")],
+    typeLines: sorted.map(qualSummaryLabel),
+    orgLine: "",
+    noteLine: "First LifeSavers holds its own certificates, the same " +
+      "way the Red Cross and the AHA hold theirs. This certificate " +
+      "authorizes teaching through First LifeSavers only — it is not " +
+      "a certification from the AHA, the Red Cross, or any other " +
+      "organization or platform.",
+    details: [
+      ["Issued / renewed", fmtDate(cert.issued_date)],
+      ["Valid until", fmtDate(cert.expiry_date)],
+      ["Certificate no.", cert.serial || "—"],
+    ],
+    serial: cert.serial,
+    signatureName: "First LifeSavers",
+    signatureLabel: "Authorized signature",
+    stamp: cert.expired ? "Expired" : "",
+    filenameBase: (cert.instructor_name || "instructor") +
+      "-instructor-certificate-" + (cert.serial || ""),
+  };
+}
+
 async function viewCertificate(params, query, seq) {
   setLoading();
   const data = await api("/api/certificates/" + encodeURIComponent(params[0]));
@@ -3187,16 +3315,11 @@ async function viewCertificate(params, query, seq) {
     '<div class="toolbar no-print">' +
       '<a class="btn ghost" href="#/certificates">&larr; Certificates</a>' +
       certBadge(cert) +
-      '<span class="spacer"></span>' +
-      '<button type="button" class="btn" id="print-cert">Print / save PDF</button>' +
     "</div>" +
     certificateHtml(cert) +
-    '<p class="muted small no-print" style="text-align:center">' +
-      "Tip: in the print dialog choose Landscape and “Background graphics” " +
-      "for the full design.</p>");
-  document.getElementById("print-cert").addEventListener("click", function () {
-    window.print();
-  });
+    certDownloadMenuHtml());
+  wireCertDownloads(document.getElementById("view"),
+    studentCertDownloadData(cert));
 }
 
 /* --------------------- Instructor certificate -------------------------- */
@@ -3204,8 +3327,15 @@ async function viewCertificate(params, query, seq) {
    Certificate, with what they can teach by organization. */
 
 function instructorCertificateHtml(cert) {
-  const quals = (cert.qualifications || []).map(function (q) {
-    return esc(qualSummaryLabel(q));
+  const sorted = (cert.qualifications || []).slice().sort(function (a, b) {
+    const aFls = a.organization === "First LifeSavers" ? 0 : 1;
+    const bFls = b.organization === "First LifeSavers" ? 0 : 1;
+    return aFls - bFls;
+  });
+  const quals = sorted.map(function (q) {
+    const label = esc(qualSummaryLabel(q));
+    return q.organization === "First LifeSavers"
+      ? '<span class="cert-fls-qual">' + label + "</span>" : label;
   });
   return '<div class="certificate-sheet"><div class="certificate-inner">' +
     (cert.expired ? '<div class="cert-stamp">Expired</div>' : "") +
@@ -3214,11 +3344,17 @@ function instructorCertificateHtml(cert) {
     '<h2 class="cert-title">Instructor Certificate</h2>' +
     '<p class="cert-presented">This is to certify that</p>' +
     '<div class="cert-name">' + esc(cert.instructor_name) + "</div>" +
-    '<p class="cert-presented">is a certified First LifeSavers instructor' +
+    '<p class="cert-presented">is authorized to teach through ' +
+      "<strong>First LifeSavers</strong>" +
       (quals.length ? ", approved to teach" : "") + "</p>" +
     (quals.length
       ? '<div class="cert-type cert-type-small">' + quals.join("<br>") + "</div>"
       : "") +
+    '<p class="cert-note">First LifeSavers holds its own certificates, ' +
+      "the same way the Red Cross and the AHA hold theirs. This " +
+      "certificate authorizes teaching through First LifeSavers only — " +
+      "it is not a certification from the AHA, the Red Cross, or any " +
+      "other organization or platform.</p>" +
     '<div class="certificate-details">' +
       '<div><div class="label">Issued / renewed</div><div class="value">' +
         esc(fmtDate(cert.issued_date)) + "</div></div>" +
@@ -3259,8 +3395,6 @@ function instructorCertPageHtml(data, opts) {
         ? '<button type="button" class="btn secondary" id="renew-inst-cert">' +
           "Renew (1 year)</button>"
         : "") +
-      '<button type="button" class="btn" id="print-inst-cert">' +
-        "Print / save PDF</button>" +
     "</div>" +
     (cert.expired
       ? '<div class="alert error no-print">This instructor certificate ' +
@@ -3269,10 +3403,14 @@ function instructorCertPageHtml(data, opts) {
           ? "Renew it to restore teaching/issuing."
           : "Ask an admin to renew it — until then teaching and issuing " +
             "certificates are blocked.") + "</div>"
-      : '<p class="muted no-print">Valid for one year of teaching. ' +
-        "An admin renews it before " + esc(fmtDate(cert.expiry_date)) +
-        ".</p>") +
+      : '<p class="muted no-print">Valid for one year of teaching ' +
+        "through First LifeSavers. First LifeSavers holds its own " +
+        "certificates, like the Red Cross and the AHA hold theirs — " +
+        "this certificate is for teaching on First LifeSavers, not " +
+        "eligibility on other platforms. An admin renews it before " +
+        esc(fmtDate(cert.expiry_date)) + ".</p>") +
     instructorCertificateHtml(cert) +
+    certDownloadMenuHtml() +
     (renewals.length
       ? '<section class="card no-print"><h2>Renewal history</h2>' +
         renewals.map(function (r) {
@@ -3286,16 +3424,13 @@ function instructorCertPageHtml(data, opts) {
               ? " · previous expiry " + esc(fmtDate(r.previous_expiry_date))
               : "") + "</span></div></div>";
         }).join("") + "</section>"
-      : "") +
-    '<p class="muted small no-print" style="text-align:center">' +
-      "Tip: in the print dialog choose Landscape and “Background " +
-      "graphics” for the full design.</p>";
+      : "");
 }
 
-function wireInstructorCertPage(instructorId, instructorName) {
-  const printBtn = document.getElementById("print-inst-cert");
-  if (printBtn) {
-    printBtn.addEventListener("click", function () { window.print(); });
+function wireInstructorCertPage(instructorId, instructorName, cert) {
+  if (cert) {
+    wireCertDownloads(document.getElementById("view"),
+      instructorCertDownloadData(cert));
   }
   const renewBtn = document.getElementById("renew-inst-cert");
   if (renewBtn) {
@@ -3318,7 +3453,7 @@ async function viewMyInstructorCertificate(params, query, seq) {
   if (!stillCurrent(seq)) return;
   setView(pageHead("My instructor certificate") +
     instructorCertPageHtml(data, { backHref: "#/account" }));
-  wireInstructorCertPage(state.user.id, state.user.name);
+  wireInstructorCertPage(state.user.id, state.user.name, data.item);
 }
 
 async function viewAdminInstructorCertificate(params, query, seq) {
@@ -3331,7 +3466,7 @@ async function viewAdminInstructorCertificate(params, query, seq) {
     instructorCertPageHtml(data, {
       backHref: "#/admin/instructors", canRenew: true,
     }));
-  wireInstructorCertPage(params[0], name);
+  wireInstructorCertPage(params[0], name, data.item);
 }
 
 /* -------------------- Admin: certificate design ------------------------ */
@@ -3352,6 +3487,9 @@ function sampleInstructorCert() {
   return {
     instructor_name: "Sample Instructor",
     qualifications: [
+      { type_name: "BLS", organization: "First LifeSavers" },
+      { type_name: "Heartsaver", organization: "First LifeSavers",
+        implied: true, included_with: "BLS" },
       { type_name: "BLS", organization: "AHA" },
       { type_name: "Heartsaver", organization: "AHA",
         implied: true, included_with: "BLS" },
@@ -3380,17 +3518,34 @@ async function viewAdminCertificateDesign(params, query, seq) {
         '<a class="btn ghost" href="certificate-sample.html" target="_blank" ' +
         'rel="noopener">Open sample page</a></div></div>' +
       '<div class="cert-preview" data-preview="student">' +
-        certificateHtml(sampleStudentCert()) + "</div></section>" +
+        certificateHtml(sampleStudentCert()) + "</div>" +
+      '<div data-download-scope="student">' + certDownloadMenuHtml() +
+      "</div></section>" +
     '<section class="card"><div class="page-head" style="margin-bottom:.6rem">' +
       "<h2>Instructor certificate</h2>" +
       '<div class="btn-row"><button type="button" class="btn secondary" ' +
         'data-print-preview="instructor">Print sample</button></div></div>' +
-      '<p class="muted small">Every approved instructor gets one. It ' +
-        "lists what they can teach by organization and expires after " +
-        "one year; renew it from Admin → Instructors &amp; tokens.</p>" +
+      '<p class="muted small">Every approved instructor gets one. ' +
+        "First LifeSavers holds its own certificates, the same way " +
+        "the Red Cross and the AHA hold theirs — this certificate " +
+        "authorizes teaching through First LifeSavers only, not " +
+        "eligibility on other platforms. Which certificates First " +
+        "LifeSavers holds, and their stages (for example BLS also " +
+        "qualifies for Heartsaver), are set in " +
+        '<a href="#/admin/organizations">Admin → Organizations</a>. ' +
+        "It expires after one year; renew it from Admin → " +
+        "Instructors &amp; tokens.</p>" +
       '<div class="cert-preview" data-preview="instructor">' +
         instructorCertificateHtml(sampleInstructorCert()) +
+      "</div>" +
+      '<div data-download-scope="instructor">' + certDownloadMenuHtml() +
       "</div></section>");
+  wireCertDownloads(
+    document.querySelector('[data-download-scope="student"]'),
+    studentCertDownloadData(sampleStudentCert()));
+  wireCertDownloads(
+    document.querySelector('[data-download-scope="instructor"]'),
+    instructorCertDownloadData(sampleInstructorCert()));
   document.getElementById("view")
     .querySelectorAll("[data-print-preview]").forEach(function (btn) {
       btn.addEventListener("click", function () {
@@ -3401,6 +3556,109 @@ async function viewAdminCertificateDesign(params, query, seq) {
         }, 500);
       });
     });
+}
+
+
+/* ------------------- Admin: instructor feedback ------------------------ */
+/* Feedback visitors send from the public instructors page. Nothing is
+   shown publicly until an admin approves it here. */
+
+function feedbackStarsHtml(rating) {
+  if (!rating) return "";
+  let stars = "";
+  for (let i = 1; i <= 5; i++) stars += i <= rating ? "★" : "☆";
+  return '<span class="feedback-stars" aria-label="' + esc(rating) +
+    ' out of 5 stars">' + stars + "</span> ";
+}
+
+async function viewAdminInstructorFeedback(params, query, seq) {
+  setLoading();
+  const status = query.get("status") || "pending";
+  const data = await api("/api/admin/instructor-feedback?status=" +
+    encodeURIComponent(status));
+  if (!stillCurrent(seq)) return;
+  const items = data.items || [];
+  const counts = data.counts || {};
+  const tabs = [
+    ["pending", "Pending" + (counts.pending ? " (" + counts.pending + ")" : "")],
+    ["approved", "Approved / shown" +
+      (counts.approved ? " (" + counts.approved + ")" : "")],
+    ["hidden", "Hidden" + (counts.hidden ? " (" + counts.hidden + ")" : "")],
+    ["all", "All"],
+  ].map(function (t) {
+    return {
+      href: "#/admin/instructor-feedback?status=" + t[0],
+      label: t[1], active: status === t[0],
+    };
+  });
+
+  const rows = items.map(function (f) {
+    const actions = [];
+    if (f.status !== "approved") {
+      actions.push('<button type="button" class="btn small" ' +
+        'data-feedback-approve="' + esc(f.id) + '">Approve — show</button>');
+    }
+    if (f.status !== "hidden") {
+      actions.push('<button type="button" class="btn small secondary" ' +
+        'data-feedback-hide="' + esc(f.id) + '">Hide</button>');
+    }
+    actions.push('<button type="button" class="btn small danger-ghost" ' +
+      'data-feedback-delete="' + esc(f.id) + '">Delete</button>');
+    return '<div class="list-item feedback-admin-item" data-search-item><div class="main">' +
+      "<strong>" + esc(f.instructor_name || "Instructor") + "</strong> " +
+      feedbackStarsHtml(f.rating) +
+      (f.status === "pending"
+        ? '<span class="badge amber">Pending</span>'
+        : f.status === "approved"
+          ? '<span class="badge green">Shown</span>'
+          : '<span class="badge gray">Hidden</span>') +
+      '<p class="feedback-body">' + esc(f.body) + "</p>" +
+      '<span class="muted small">From ' +
+        esc(f.author_name || "Anonymous") +
+        (f.author_email ? " · " + esc(f.author_email) : "") +
+        " · " + esc(fmtDateTime(f.created_at)) + "</span></div>" +
+      '<div class="btn-row">' + actions.join("") + "</div></div>";
+  }).join("");
+
+  setView(pageHead("Instructor feedback") +
+    '<p class="muted">Feedback visitors send from the public ' +
+      "instructors page. It is <strong>not shown publicly</strong> " +
+      "until you approve it. Hide it to take it off the page.</p>" +
+    tabsHtml(tabs) +
+    listSectionHtml("Feedback", items.length,
+      rows || '<p class="muted">No feedback here yet. When a visitor ' +
+        "sends feedback from the public instructors page, it waits " +
+        "here for your approval.</p>",
+      { searchPlaceholder: "Search instructor, feedback or sender…" }));
+
+  const view = document.getElementById("view");
+  function decide(attr, nextStatus, message) {
+    view.querySelectorAll("[" + attr + "]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        actAndRefresh(async function () {
+          await api("/api/admin/instructor-feedback/" +
+            encodeURIComponent(btn.getAttribute(attr)),
+            { method: "PATCH", body: { status: nextStatus } });
+          refreshApprovalBadge();
+        }, message);
+      });
+    });
+  }
+  decide("data-feedback-approve", "approved",
+    "Feedback approved — it now shows on the public instructors page.");
+  decide("data-feedback-hide", "hidden",
+    "Feedback hidden — it no longer shows publicly.");
+  view.querySelectorAll("[data-feedback-delete]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      if (!confirmAction("Delete this feedback permanently?")) return;
+      actAndRefresh(async function () {
+        await api("/api/admin/instructor-feedback/" +
+          encodeURIComponent(btn.dataset.feedbackDelete),
+          { method: "DELETE" });
+        refreshApprovalBadge();
+      }, "Feedback deleted.");
+    });
+  });
 }
 
 /* ------------------- Admin: certificate approvals ---------------------- */
@@ -4123,6 +4381,11 @@ async function refreshApprovalBadge() {
     document.querySelectorAll("[data-approval-badge]").forEach(function (el) {
       el.textContent = count > 99 ? "99+" : String(count);
       el.hidden = !count;
+    });
+    const feedbackCount = data.pending_instructor_feedback || 0;
+    document.querySelectorAll("[data-feedback-badge]").forEach(function (el) {
+      el.textContent = feedbackCount > 99 ? "99+" : String(feedbackCount);
+      el.hidden = !feedbackCount;
     });
   } catch (e) { /* badge is best-effort */ }
 }

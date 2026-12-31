@@ -576,3 +576,64 @@ CREATE TABLE IF NOT EXISTS user_notifications (
 );
 CREATE INDEX IF NOT EXISTS idx_user_notifications_user
   ON user_notifications (user_id, read_at, created_at);
+
+-- =====================================================================
+-- 2026-12-31 (later): First LifeSavers is its OWN certificate
+-- organization (like AHA / Red Cross hold theirs), and public
+-- instructor feedback with admin approval.
+-- =====================================================================
+
+-- Seed the First LifeSavers organization once (guarded by a settings
+-- flag so admin edits to its certificates / stage rules are not undone
+-- by the next schema re-apply). Default certificates First LifeSavers
+-- holds: BLS, Heartsaver, CPR/AED, First Aid — admin-editable in
+-- Admin -> Organizations. Stage rule seeded: under First LifeSavers,
+-- BLS also qualifies for Heartsaver.
+INSERT OR IGNORE INTO organizations (name, short_name, active, created_at, updated_at)
+VALUES ('First LifeSavers', 'First LifeSavers', 1,
+        '1970-01-01T00:00:00.000Z', '1970-01-01T00:00:00.000Z');
+
+INSERT OR IGNORE INTO organization_certificates (organization_id, certificate_type_id)
+SELECT o.id, t.id FROM organizations o, certificate_types t
+WHERE o.name = 'First LifeSavers'
+  AND t.code IN ('BLS', 'HEARTSAVER', 'CPR-AED', 'FIRST-AID')
+  AND NOT EXISTS (
+    SELECT 1 FROM settings WHERE key = 'seeded_firstlifesavers_org');
+
+INSERT OR IGNORE INTO organization_qualification_implications
+  (organization_id, from_certificate_type_id, to_certificate_type_id, created_at)
+SELECT o.id, f.id, t.id, '1970-01-01T00:00:00.000Z'
+  FROM organizations o, certificate_types f, certificate_types t
+ WHERE o.name = 'First LifeSavers' AND f.code = 'BLS' AND t.code = 'HEARTSAVER'
+   AND NOT EXISTS (
+     SELECT 1 FROM settings WHERE key = 'seeded_firstlifesavers_org');
+
+INSERT OR IGNORE INTO settings (key, value)
+VALUES ('seeded_firstlifesavers_org', '1');
+
+-- Public feedback about an instructor, submitted from the published
+-- instructors page. Starts 'pending' (never shown publicly); an admin
+-- approves it ('approved' = shown) or hides it ('hidden'). Email is
+-- stored for admin follow-up only and is never shown publicly.
+-- submitter_key is a hashed IP/email key used only for rate limiting.
+CREATE TABLE IF NOT EXISTS instructor_feedback (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  instructor_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  author_name TEXT,
+  author_email TEXT,
+  rating INTEGER CHECK (rating IS NULL OR (rating >= 1 AND rating <= 5)),
+  body TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'approved', 'hidden')),
+  submitter_key TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  decided_by INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  decided_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_instructor_feedback_instructor
+  ON instructor_feedback (instructor_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_instructor_feedback_status
+  ON instructor_feedback (status, created_at);
+CREATE INDEX IF NOT EXISTS idx_instructor_feedback_submitter
+  ON instructor_feedback (submitter_key, created_at);

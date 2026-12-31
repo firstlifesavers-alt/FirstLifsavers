@@ -173,3 +173,34 @@ Handles are stable, stored in chat_members, derived from name (unique; `all` res
   GET /api/notifications/unread-count (adds pending_certificate_approvals
   for admin). Dashboard counts add pending_certificate_approvals,
   instructor_certificates_expiring, instructor_certificates_expired.
+
+## First LifeSavers organization, certificate downloads, instructor feedback
+
+- **First LifeSavers is its own certificate organization** (seeded alongside
+  AHA/Red Cross; seed-once so admin edits persist). Default certificates it
+  holds: BLS, Heartsaver, CPR/AED, First Aid — admin edits in
+  Admin → Organizations (certificate checkboxes) and sets its stages
+  (included-qualification rules; seeded BLS -> Heartsaver under
+  First LifeSavers too). Instructors can be qualified under
+  First LifeSavers like any organization and issue its certificates.
+  The Instructor Certificate authorizes teaching through First LifeSavers
+  only — not eligibility with AHA/Red Cross/other platforms.
+- **Certificate downloads** are client-side (`docs/cert-download.js`, no
+  server/cost): letter 8.5x11in landscape (3300x2550px, PDF 792x612pt) or
+  business card 3.5x2in (1050x600px, PDF 252x144pt), each as PDF or PNG.
+  Available on student certificates, instructor certificates, and the
+  Admin → Certificate design samples. Pending/rejected certificates have
+  no download.
+- **Instructor feedback**: POST /api/public/instructors/:id/feedback
+  {author_name?, author_email?, rating? 1-5, body, website honeypot} ->
+  201 pending (404 if page unpublished/instructor not listed, 429 rate
+  limit 5/hour/IP+email). GET /api/public/instructors items include
+  id, feedback[] (approved only), feedback_count, average_rating; author
+  email is never public. Admin: GET /api/admin/instructor-feedback?status=
+  pending|approved|hidden|all -> {items, counts};
+  PATCH /api/admin/instructor-feedback/:id {status} approve/hide;
+  DELETE same. Admins are notified in-app (pending_instructor_feedback in
+  GET /api/notifications/unread-count) + queued email to ADMIN_EMAIL.
+- **Public page headers** (classes/instructors/sample): logged out shows
+  See my certificates + Instructor login; logged in shows who + Open
+  portal (students: My certificates) + Log out (`docs/public-header.js`).

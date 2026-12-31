@@ -22,6 +22,133 @@
     return gender === "male" ? "Male" : gender === "female" ? "Female" : "";
   }
 
+  function stars(rating) {
+    if (!rating) return "";
+    var out = "";
+    for (var i = 1; i <= 5; i++) out += i <= rating ? "★" : "☆";
+    return '<span class="feedback-stars" aria-label="' + esc(rating) +
+      ' out of 5 stars">' + out + "</span> ";
+  }
+
+  function fmtDate(iso) {
+    var d = new Date(iso);
+    if (isNaN(d)) return "";
+    return d.toLocaleDateString(undefined, {
+      month: "short", day: "numeric", year: "numeric",
+    });
+  }
+
+  function feedbackHtml(person) {
+    var items = person.feedback || [];
+    var head = "";
+    if (items.length) {
+      head = '<p class="feedback-summary">' +
+        (person.average_rating ? stars(Math.round(person.average_rating)) +
+          "<strong>" + esc(person.average_rating) + "</strong> · " : "") +
+        esc(items.length) + (items.length === 1 ? " review" : " reviews") +
+        "</p>";
+    }
+    var list = items.map(function (f) {
+      return '<div class="feedback-item">' + stars(f.rating) +
+        '<span class="feedback-text">' + esc(f.body) + "</span>" +
+        '<div class="muted small">— ' + esc(f.author_name || "Anonymous") +
+        (f.created_at ? " · " + esc(fmtDate(f.created_at)) : "") +
+        "</div></div>";
+    }).join("");
+    return '<div class="instructor-feedback">' + head + list +
+      '<button type="button" class="btn small secondary feedback-toggle" ' +
+        'data-feedback-toggle="' + esc(person.id) + '">Send feedback</button>' +
+      '<form class="feedback-form" data-feedback-form="' + esc(person.id) +
+        '" hidden novalidate>' +
+        '<div class="alert" role="alert" hidden></div>' +
+        '<label>Your rating (optional)' +
+          '<span class="feedback-star-input" role="radiogroup" ' +
+            'aria-label="Rating">' +
+            [5, 4, 3, 2, 1].map(function (n) {
+              return '<label class="star-choice">' +
+                '<input type="radio" name="rating" value="' + n + '">' +
+                '<span aria-hidden="true">★</span>' +
+                '<span class="sr-only">' + n + " stars</span></label>";
+            }).join("") +
+          "</span></label>" +
+        '<label>Your name (optional)' +
+          '<input type="text" name="author_name" maxlength="80" ' +
+            'autocomplete="name" placeholder="Shown with your feedback">' +
+        "</label>" +
+        '<label>Your email (optional, never shown)' +
+          '<input type="email" name="author_email" maxlength="120" ' +
+            'autocomplete="email" placeholder="Only if we need to reply">' +
+        "</label>" +
+        '<label>Feedback *' +
+          '<textarea name="body" rows="3" maxlength="1000" required ' +
+            'placeholder="How was your class with ' + esc(person.name) +
+            '?"></textarea></label>' +
+        // Honeypot: hidden from people, catches simple bots.
+        '<label class="hp-field" aria-hidden="true">Website' +
+          '<input type="text" name="website" tabindex="-1" ' +
+            'autocomplete="off"></label>' +
+        '<p class="muted small">Feedback is reviewed by an admin ' +
+          "before it appears on this page.</p>" +
+        '<button type="submit" class="btn small">Send feedback</button>' +
+      "</form></div>";
+  }
+
+  function wireFeedback() {
+    root.querySelectorAll("[data-feedback-toggle]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var form = root.querySelector(
+          '[data-feedback-form="' + btn.dataset.feedbackToggle + '"]');
+        if (!form) return;
+        form.hidden = !form.hidden;
+        if (!form.hidden) {
+          var area = form.querySelector("textarea");
+          if (area) area.focus();
+        }
+      });
+    });
+    root.querySelectorAll("[data-feedback-form]").forEach(function (form) {
+      form.addEventListener("submit", function (ev) {
+        ev.preventDefault();
+        var alertBox = form.querySelector(".alert");
+        var submit = form.querySelector('[type="submit"]');
+        var ratingEl = form.querySelector('[name="rating"]:checked');
+        var payload = {
+          author_name: form.author_name.value.trim(),
+          author_email: form.author_email.value.trim(),
+          rating: ratingEl ? Number(ratingEl.value) : null,
+          body: form.body.value.trim(),
+          website: form.website.value,
+        };
+        submit.disabled = true;
+        fetch(API_BASE + "/api/public/instructors/" +
+            encodeURIComponent(form.dataset.feedbackForm) + "/feedback", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        }).then(function (res) {
+          return res.json().catch(function () { return {}; })
+            .then(function (data) {
+              if (!res.ok) {
+                throw new Error(data.error ||
+                  "Could not send feedback. Please try again.");
+              }
+              return data;
+            });
+        }).then(function (data) {
+          form.innerHTML = '<p class="feedback-thanks" role="status">' +
+            esc(data.message ||
+              "Thank you — your feedback was sent for admin review.") +
+            "</p>";
+        }).catch(function (err) {
+          alertBox.hidden = false;
+          alertBox.className = "alert error";
+          alertBox.textContent = err.message;
+          submit.disabled = false;
+        });
+      });
+    });
+  }
+
   function instructorCard(person) {
     var quals = (person.qualifications || []).map(function (q) {
       return '<span class="badge navy">' + esc(q.type_name) +
@@ -47,6 +174,7 @@
         "</div>" +
         "<p>" + (quals ||
           '<span class="muted small">Qualifications coming soon.</span>') + "</p>" +
+        feedbackHtml(person) +
       "</article>"
     );
   }
@@ -119,6 +247,7 @@
         'No matches for “<span data-list-query></span>”. ' +
         'Try a different search.</p></div>';
       wireSearch(items.length);
+      wireFeedback();
     })
     .catch(function () {
       root.innerHTML =

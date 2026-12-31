@@ -37,7 +37,7 @@
         <p class="muted small" style="margin:.25rem 0 0">Demo data only — this is exactly how a real issued certificate prints.</p>
       </div>
       <span class="spacer"></span>
-      <button type="button" class="btn" onclick="window.print()">Print / save PDF</button>
+      <button type="button" class="btn" onclick="window.print()">Print</button>
     </div>
 
     <div class="certificate-sheet"><div class="certificate-inner">
@@ -81,11 +81,48 @@
       </div>
     </div></div>
 
-    <p class="muted small no-print" style="text-align:center">
-      Tip: in the print dialog choose Landscape and “Background graphics” for the full design.
-    </p>
+    <section class="card no-print cert-download-card">
+      <h2>Download certificate</h2>
+      <p class="muted small">Full-size letter (8.5 × 11 in) or wallet-size
+        business card (3.5 × 2 in), as a PDF or an image. (Sample data.)</p>
+      <div class="cert-download-grid">
+        <button type="button" class="btn secondary cert-download-btn" data-sample-download="letter-pdf"><strong>Letter PDF</strong><span>8.5 × 11 in</span></button>
+        <button type="button" class="btn secondary cert-download-btn" data-sample-download="letter-png"><strong>Letter image</strong><span>8.5 × 11 in PNG</span></button>
+        <button type="button" class="btn secondary cert-download-btn" data-sample-download="card-pdf"><strong>Business card PDF</strong><span>3.5 × 2 in</span></button>
+        <button type="button" class="btn secondary cert-download-btn" data-sample-download="card-png"><strong>Business card image</strong><span>3.5 × 2 in PNG</span></button>
+      </div>
+    </section>
   </main>
 
   <footer class="site-footer no-print">First LifeSavers — CPR / AED / First Aid / BLS training.</footer>
+  <script src="config.js"></script>
+  <script src="public-header.js"></script>
+  <script src="cert-download.js"></script>
+  <script>
+    document.querySelectorAll("[data-sample-download]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var parts = btn.dataset.sampleDownload.split("-");
+        window.CertDownload.downloadCertificate({
+          name: "Yaakov Cohen",
+          title: "Certificate of Completion",
+          cardTitle: "Certificate",
+          presented: "This is to certify that",
+          actionLines: ["has successfully completed the requirements for"],
+          typeLines: ["CPR/AED"],
+          orgLine: "through AHA",
+          details: [
+            ["Issue date", "Dec 28, 2026"],
+            ["Expiration date", "Dec 28, 2028"],
+            ["Instructor", "Abe (sample instructor)"],
+            ["Certificate no.", "FL-2026-000123"]
+          ],
+          serial: "FL-2026-000123",
+          signatureName: "Abe",
+          signatureLabel: "Instructor signature",
+          filenameBase: "sample-certificate"
+        }, parts[0], parts[1]);
+      });
+    });
+  </script>
 </body>
 </html>
