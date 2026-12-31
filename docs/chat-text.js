@@ -69,8 +69,66 @@
     return html.replace(/\n/g, "<br>");
   }
 
+  /**
+   * True when the text contains a real @all mention token: at the start
+   * or after a non-word, non-@ character, and not glued to more handle
+   * characters. So "@all", "hi @all!" match; "a@all" (email-like),
+   * "@allison" and "@all-hands" do not.
+   */
+  function containsAllMention(text) {
+    return /(^|[^\w@])@all(?![a-zA-Z0-9_-])/i.test(String(text == null ? "" : text));
+  }
+
+  /**
+   * Highlight valid @mentions for the composer backdrop overlay. The
+   * visible text is character-for-character the input text (newlines
+   * kept, everything escaped) so the overlay lines up exactly with the
+   * transparent textarea on top of it. members: [{handle}] or [handle].
+   * @all gets its own amber class; unknown handles stay plain, so
+   * deleting part of a mention un-highlights it automatically.
+   */
+  function renderComposerHighlights(text, members) {
+    const known = {};
+    (members || []).forEach(function (m) {
+      const handle = typeof m === "string" ? m : m && m.handle;
+      if (handle) known[String(handle).toLowerCase()] = true;
+    });
+    const src = String(text == null ? "" : text);
+    const tokenRe = /(^|[^\w@])(@[a-zA-Z0-9][a-zA-Z0-9_-]*)/g;
+    let html = "";
+    let last = 0;
+    let match;
+    while ((match = tokenRe.exec(src)) !== null) {
+      const tokenStart = match.index + (match[1] ? match[1].length : 0);
+      html += escHtml(src.slice(last, tokenStart));
+      const raw = match[2];
+      const handle = raw.slice(1).toLowerCase();
+      if (handle === "all") {
+        html += '<span class="composer-mention composer-mention-all">' +
+          escHtml(raw) + "</span>";
+      } else if (known[handle]) {
+        html += '<span class="composer-mention">' + escHtml(raw) + "</span>";
+      } else {
+        html += escHtml(raw);
+      }
+      last = tokenStart + raw.length;
+    }
+    html += escHtml(src.slice(last));
+    // A trailing newline needs a following character or the backdrop
+    // would be one line shorter than the textarea.
+    if (src.endsWith("\n")) html += " ";
+    return html;
+  }
+
   global.renderChatBody = renderChatBody;
+  global.containsAllMention = containsAllMention;
+  global.renderComposerHighlights = renderComposerHighlights;
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = { renderChatBody: renderChatBody, escHtml: escHtml };
+    module.exports = {
+      renderChatBody: renderChatBody,
+      escHtml: escHtml,
+      containsAllMention: containsAllMention,
+      renderComposerHighlights: renderComposerHighlights,
+    };
   }
 })(typeof window !== "undefined" ? window : globalThis);

@@ -853,10 +853,58 @@ tr:last-child td { border-bottom: 0; }
   background: #fff;
 }
 .chat-composer textarea { min-height: 52px; max-height: 140px; }
+/* Slack-style mention highlighting inside the type box: a backdrop div
+   behind a transparent-text textarea renders the same text with valid
+   @mentions colored. Metrics must match the textarea exactly, and the
+   highlight spans use background/shadow only (no padding or weight
+   change) so characters never shift. */
+.chat-input-wrap { position: relative; }
+.chat-input-backdrop {
+  position: absolute; inset: 0; overflow: hidden; pointer-events: none;
+  font: inherit; font-size: 16px; line-height: 1.5; color: var(--ink);
+  padding: .72rem .8rem; border: 1px solid transparent; border-radius: 10px;
+  white-space: pre-wrap; overflow-wrap: break-word;
+}
+.chat-input-wrap textarea {
+  position: relative; z-index: 1; display: block; background: transparent;
+  color: transparent; caret-color: var(--navy);
+}
+.chat-input-wrap textarea::placeholder { color: var(--muted); opacity: 1; }
+.chat-input-wrap textarea::selection {
+  background: rgba(211, 33, 58, .28); color: transparent;
+}
+.composer-mention {
+  background: #dbe7fb; color: var(--navy); border-radius: 5px;
+  box-shadow: 0 0 0 2px #dbe7fb;
+}
+.composer-mention-all {
+  background: #f7dfae; color: var(--amber);
+  box-shadow: 0 0 0 2px #f7dfae;
+}
 .chat-composer-row {
   display: flex; align-items: center; gap: .75rem; margin-top: .55rem;
+  flex-wrap: nowrap; min-width: 0;
 }
-.chat-composer-row .chat-send { margin-left: auto; min-width: 110px; }
+.chat-composer-row .chat-send { margin-left: auto; min-width: 110px; flex: 0 0 auto; }
+.chat-composer-hint { min-width: 0; }
+/* @all confirmation dialog */
+.chat-confirm-backdrop {
+  position: fixed; inset: 0; z-index: 90;
+  background: rgba(16, 26, 45, .55);
+  display: flex; align-items: center; justify-content: center;
+  padding: 1rem;
+}
+.chat-confirm-backdrop[hidden] { display: none; }
+.chat-confirm {
+  background: #fff; border-radius: 16px; box-shadow: var(--shadow);
+  max-width: 420px; width: 100%; padding: 1.25rem;
+}
+.chat-confirm h2 { margin-bottom: .4rem; }
+.chat-confirm p { color: var(--ink); margin-bottom: 1rem; }
+.chat-confirm-actions {
+  display: flex; gap: .6rem; justify-content: flex-end; flex-wrap: wrap;
+}
+.chat-confirm-actions .btn { min-height: 46px; min-width: 104px; }
 .chat-announce-toggle { color: var(--navy); }
 .chat-announce-toggle .icon { width: 18px; height: 18px; color: var(--red); }
 .chat-mention-box {
@@ -876,6 +924,19 @@ tr:last-child td { border-bottom: 0; }
 .chat-mention-choice.active, .chat-mention-choice:hover { background: #f1f4fa; }
 .chat-mention-choice strong { color: var(--navy); }
 .chat-mention-choice span { color: var(--muted); font-size: .85rem; }
+/* @all in the dropdown: amber, clearly different from instructors. */
+.chat-mention-choice-all { background: var(--amber-bg); }
+.chat-mention-choice-all strong { color: var(--amber); }
+.chat-mention-choice-all span { color: var(--amber); font-weight: 700; }
+.chat-mention-choice-all.active, .chat-mention-choice-all:hover {
+  background: #f7dfae;
+}
+.chat-mention-all-icon {
+  width: 34px; height: 34px; border-radius: 50%; flex: 0 0 auto;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: #f7dfae; color: var(--amber);
+}
+.chat-mention-all-icon .icon { width: 18px; height: 18px; }
 .chat-notifications {
   position: absolute; inset: 0; z-index: 8; background: #fff;
   display: flex; flex-direction: column;
@@ -909,6 +970,21 @@ tr:last-child td { border-bottom: 0; }
   .chat-composer { padding: .6rem .65rem .7rem; }
   .chat-head { padding: .8rem .9rem .6rem; }
   .chat-time { margin-left: 0; }
+  /* Composer action row must fit fully on a phone: compact icon
+     controls, Send always fully visible and tappable. */
+  .chat-composer-row { gap: .45rem; }
+  .chat-composer-hint { display: none; }
+  .chat-announce-toggle { gap: .3rem; min-height: 44px; flex: 0 0 auto; }
+  .chat-announce-label { display: none; }
+  .chat-attach {
+    min-width: 46px; min-height: 46px; padding: .55rem .6rem;
+    justify-content: center; flex: 0 0 auto;
+  }
+  .chat-image-label { display: none; }
+  .chat-composer-row .chat-send {
+    min-width: 0; min-height: 46px; padding: .6rem .95rem;
+  }
+  .chat-confirm-actions .btn { flex: 1 1 0; }
 }
 
 /* Public instructors page */

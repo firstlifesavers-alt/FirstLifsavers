@@ -997,7 +997,8 @@ test('admin creates instructor with temp password; validation errors are {error}
 // ------------------------------------------------------------- instructor chat
 
 import { createRequire } from 'node:module';
-const { renderChatBody } = createRequire(import.meta.url)('../docs/chat-text.js');
+const { renderChatBody, containsAllMention, renderComposerHighlights } =
+  createRequire(import.meta.url)('../docs/chat-text.js');
 
 async function makeStudentAccount(env, adminToken) {
   // Instructor issues a cert to a student, student claims account.
@@ -1271,6 +1272,62 @@ test('chat text rendering: links colored, mentions colored, mine highlighted, XS
 
   const quoted = renderChatBody('"><img src=x onerror=alert(1)>', [], null);
   assert.doesNotMatch(quoted, /<img/);
+});
+
+test('chat composer: mention highlight tokens + @all detection + confirm UI', () => {
+  const members = [{ handle: 'yaakov-cohen' }, { handle: 'abe-admin' }];
+  // Valid instructor mention highlighted; @all in its own amber class;
+  // unknown / partially-deleted handles stay plain; text is escaped.
+  const html = renderComposerHighlights(
+    'Hi @yaakov-cohen and @all, not @stranger or @yaakov-cohe <b>x</b>',
+    members);
+  assert.match(html,
+    /<span class="composer-mention">@yaakov-cohen<\/span>/);
+  assert.match(html,
+    /<span class="composer-mention composer-mention-all">@all<\/span>/);
+  assert.doesNotMatch(html, /composer-mention[^>]*>@stranger/);
+  assert.doesNotMatch(html, /composer-mention[^>]*>@yaakov-cohe</);
+  assert.match(html, /&lt;b&gt;x&lt;\/b&gt;/);
+  // Email-like text is not a mention; trailing newline keeps a
+  // following character so the backdrop stays the same height.
+  assert.doesNotMatch(
+    renderComposerHighlights('mail a@yaakov-cohen', members),
+    /composer-mention/);
+  assert.ok(renderComposerHighlights('line\n', members).endsWith('\n '));
+
+  // @all confirmation triggers only on a real @all token.
+  for (const yes of ['@all', 'hi @all!', '(@all)', 'line\n@all please',
+    '@ALL heads up']) {
+    assert.equal(containsAllMention(yes), true, yes);
+  }
+  for (const no of ['a@all', 'mail me at x@all.com', '@allison',
+    '@all-hands', '@@all', 'no mention', '@yaakov-cohen']) {
+    assert.equal(containsAllMention(no), false, no);
+  }
+
+  // UI wiring: backdrop overlay, confirm dialog (Continue/Edit),
+  // amber @all dropdown row, compact mobile composer controls.
+  const appJs = readFileSync(new URL('../docs/app.js', import.meta.url), 'utf8');
+  for (const marker of [
+    'chat-input-wrap', 'chat-input-backdrop', 'enhanceChatMentionInput',
+    'renderComposerHighlights', 'containsAllMention(text)',
+    'confirmAllMention', 'chat-all-confirm', 'Notify all instructors?',
+    'will notify ', 'all instructors. Continue or edit?',
+    'id="chat-all-edit"', 'id="chat-all-continue"',
+    'chat-mention-choice-all', 'Notify everyone',
+    'chat-announce-label', 'chat-image-label', 'chat-send-label',
+  ]) {
+    assert.ok(appJs.includes(marker), `app.js missing ${marker}`);
+  }
+  const css = readFileSync(new URL('../docs/styles.css', import.meta.url), 'utf8');
+  for (const marker of [
+    '.chat-input-backdrop', '.composer-mention-all',
+    '.chat-mention-choice-all', '.chat-confirm-backdrop',
+    '.chat-announce-label { display: none; }',
+    '.chat-image-label { display: none; }',
+  ]) {
+    assert.ok(css.includes(marker), `styles.css missing ${marker}`);
+  }
 });
 
 // ------------------------------------------- admins, gender, organizations
@@ -2051,7 +2108,7 @@ test('chat images: announcement with image is admin-only; delete removes image',
 
   // Announcement toggle is admin-only in the UI markup.
   const appJs = readFileSync(new URL('../docs/app.js', import.meta.url), 'utf8');
-  assert.ok(appJs.includes('isAdmin\n            ? \'<label class="checkbox-row chat-announce-toggle">\''),
+  assert.ok(appJs.includes('isAdmin\n            ? \'<label class="checkbox-row chat-announce-toggle" \''),
     'announcement toggle rendered only for admins');
   assert.ok(appJs.includes('id="chat-image-file"'), 'attach input exists');
 });

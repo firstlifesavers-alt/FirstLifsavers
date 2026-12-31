@@ -4340,6 +4340,78 @@ function chatFlashMessage(id) {
   return true;
 }
 
+/* Slack-style mention highlighting inside a chat textarea: wrap it with
+   a backdrop that renders the same text with valid @mentions colored
+   (@all amber). The textarea stays the real input (typing, paste,
+   mobile keyboard, selection all native); its text is transparent and
+   the backdrop shows through. Returns an update() to call after
+   programmatic value changes. */
+function enhanceChatMentionInput(input) {
+  if (!input) return function () {};
+  let wrap = input.parentElement;
+  let backdrop = wrap && wrap.classList.contains("chat-input-wrap")
+    ? wrap.querySelector(".chat-input-backdrop") : null;
+  if (!backdrop) {
+    wrap = document.createElement("div");
+    wrap.className = "chat-input-wrap";
+    input.parentNode.insertBefore(wrap, input);
+    backdrop = document.createElement("div");
+    backdrop.className = "chat-input-backdrop";
+    backdrop.setAttribute("aria-hidden", "true");
+    wrap.appendChild(backdrop);
+    wrap.appendChild(input);
+  }
+  function update() {
+    backdrop.innerHTML = window.renderComposerHighlights(
+      input.value, chatState ? chatState.members : []);
+    backdrop.scrollTop = input.scrollTop;
+    backdrop.scrollLeft = input.scrollLeft;
+  }
+  if (!input.dataset.mentionHighlight) {
+    input.dataset.mentionHighlight = "1";
+    input.addEventListener("input", update);
+    input.addEventListener("scroll", update);
+  }
+  update();
+  return update;
+}
+
+/* Confirmation before sending a message that mentions @all. Resolves
+   true for Continue, false for Edit / Esc / backdrop tap. */
+function confirmAllMention() {
+  return new Promise(function (resolve) {
+    const backdrop = document.getElementById("chat-all-confirm");
+    if (!backdrop) { resolve(true); return; }
+    const continueBtn = document.getElementById("chat-all-continue");
+    const editBtn = document.getElementById("chat-all-edit");
+    function done(result) {
+      backdrop.hidden = true;
+      continueBtn.removeEventListener("click", onContinue);
+      editBtn.removeEventListener("click", onEdit);
+      backdrop.removeEventListener("mousedown", onBackdrop);
+      document.removeEventListener("keydown", onKey, true);
+      resolve(result);
+    }
+    function onContinue() { done(true); }
+    function onEdit() { done(false); }
+    function onBackdrop(ev) { if (ev.target === backdrop) done(false); }
+    function onKey(ev) {
+      if (ev.key === "Escape") { ev.preventDefault(); done(false); }
+      if (ev.key === "Tab") {
+        // Keep focus inside the dialog.
+        ev.preventDefault();
+        (document.activeElement === continueBtn ? editBtn : continueBtn).focus();
+      }
+    }
+    continueBtn.addEventListener("click", onContinue);
+    editBtn.addEventListener("click", onEdit);
+    backdrop.addEventListener("mousedown", onBackdrop);
+    document.addEventListener("keydown", onKey, true);
+    backdrop.hidden = false;
+    editBtn.focus();
+  });
+}
+
 function renderChatMessages(keepScroll) {
   const list = document.getElementById("chat-list");
   if (!list || !chatState) return;
@@ -4473,6 +4545,7 @@ function startEditMessage(msg) {
     '<button type="button" class="btn small" data-edit-save>Save</button>' +
     '<button type="button" class="btn small ghost" data-edit-cancel>Cancel</button></div>';
   const input = bodyEl.querySelector(".chat-edit-input");
+  enhanceChatMentionInput(input);
   input.focus();
   input.setSelectionRange(input.value.length, input.value.length);
   bodyEl.querySelector("[data-edit-cancel]").addEventListener("click", function () {
@@ -4646,25 +4719,48 @@ async function viewChat(params, query, seq) {
       '<form id="chat-form" class="chat-composer">' +
         '<div class="chat-mention-box" id="chat-mention-box" hidden></div>' +
         '<div id="chat-attach-preview" class="chat-attach-preview" hidden></div>' +
-        '<textarea id="chat-input" rows="2" maxlength="2000" ' +
-          'placeholder="Message instructors… @name or @all to mention" ' +
-          'aria-label="Message instructors"></textarea>' +
+        '<div class="chat-input-wrap">' +
+          '<div class="chat-input-backdrop" aria-hidden="true"></div>' +
+          '<textarea id="chat-input" rows="2" maxlength="2000" ' +
+            'placeholder="Message instructors… @name or @all to mention" ' +
+            'aria-label="Message instructors"></textarea>' +
+        "</div>" +
         '<div class="chat-composer-row">' +
           (isAdmin
-            ? '<label class="checkbox-row chat-announce-toggle">' +
-              '<input type="checkbox" id="chat-announce"> ' + icon("megaphone") +
-              " Announcement</label>"
-            : '<span class="muted small">Enter to send · Shift+Enter for new line</span>') +
-          '<label class="btn secondary chat-attach" for="chat-image-file">' +
-            icon("image") + "Image</label>" +
+            ? '<label class="checkbox-row chat-announce-toggle" ' +
+              'title="Announcement (admin only)">' +
+              '<input type="checkbox" id="chat-announce" ' +
+              'aria-label="Send as announcement"> ' + icon("megaphone") +
+              '<span class="chat-announce-label">Announcement</span></label>'
+            : '<span class="muted small chat-composer-hint">' +
+              "Enter to send · Shift+Enter for new line</span>") +
+          '<label class="btn secondary chat-attach" for="chat-image-file" ' +
+            'title="Attach an image" aria-label="Attach an image">' +
+            icon("image") + '<span class="chat-image-label">Image</span></label>' +
           '<input type="file" id="chat-image-file" class="visually-hidden" ' +
             'accept=".jpg,.jpeg,.png,.webp,.gif,image/jpeg,image/png,' +
             'image/webp,image/gif">' +
           '<button type="submit" class="btn chat-send" id="chat-send">' +
-            icon("send") + "Send</button>" +
+            icon("send") + '<span class="chat-send-label">Send</span></button>' +
         "</div>" +
         '<div class="alert" role="alert"></div>' +
       "</form>" +
+      '<div id="chat-all-confirm" class="chat-confirm-backdrop" hidden>' +
+        '<div class="chat-confirm" role="alertdialog" aria-modal="true" ' +
+          'aria-labelledby="chat-all-confirm-title" ' +
+          'aria-describedby="chat-all-confirm-text">' +
+          '<h2 id="chat-all-confirm-title">Notify all instructors?</h2>' +
+          '<p id="chat-all-confirm-text">This message includes ' +
+            '<span class="mention mention-all">@all</span> and will notify ' +
+            "all instructors. Continue or edit?</p>" +
+          '<div class="chat-confirm-actions">' +
+            '<button type="button" class="btn ghost" id="chat-all-edit">' +
+              "Edit</button>" +
+            '<button type="button" class="btn" id="chat-all-continue">' +
+              "Continue</button>" +
+          "</div>" +
+        "</div>" +
+      "</div>" +
       '<div id="chat-notifications" class="chat-notifications" hidden>' +
         '<div class="chat-notifications-head"><h2>Notifications</h2>' +
         '<span class="btn-row">' +
@@ -4713,6 +4809,7 @@ async function viewChat(params, query, seq) {
   });
 
   const input = document.getElementById("chat-input");
+  const updateComposerHighlight = enhanceChatMentionInput(input);
   const mentionBox = document.getElementById("chat-mention-box");
   let mentionChoices = [];
   let mentionIndex = 0;
@@ -4735,11 +4832,17 @@ async function viewChat(params, query, seq) {
     if (!mentionChoices.length) { closeMentions(); return; }
     mentionIndex = 0;
     mentionBox.innerHTML = mentionChoices.map(function (m, i) {
+      const isAll = m.handle === "all";
       return '<button type="button" class="chat-mention-choice' +
+        (isAll ? " chat-mention-choice-all" : "") +
         (i === mentionIndex ? " active" : "") + '" data-handle="' + esc(m.handle) + '">' +
-        avatarHtml(m, "avatar-sm") +
-        "<strong>@" + esc(m.handle) + "</strong><span>" + esc(m.name) +
-        (m.role ? " · " + esc(m.role) : "") + "</span></button>";
+        (isAll
+          ? '<span class="chat-mention-all-icon">' + icon("megaphone") + "</span>"
+          : avatarHtml(m, "avatar-sm")) +
+        "<strong>@" + esc(m.handle) + "</strong><span>" +
+        (isAll ? "Notify everyone"
+          : esc(m.name) + (m.role ? " · " + esc(m.role) : "")) +
+        "</span></button>";
     }).join("");
     mentionBox.hidden = false;
     hydrateAvatars(mentionBox);
@@ -4758,6 +4861,7 @@ async function viewChat(params, query, seq) {
     const pos = replaced.length;
     input.focus();
     input.setSelectionRange(pos, pos);
+    updateComposerHighlight();
     closeMentions();
   }
   input.addEventListener("input", showMentions);
@@ -4836,6 +4940,12 @@ async function viewChat(params, query, seq) {
   bindForm(document.getElementById("chat-form"), async function () {
     const text = input.value.trim();
     if (!text && !attachedImage) return;
+    // @all notifies every instructor — confirm once before sending
+    // (also covers announcement + @all; announcement alone is unchanged).
+    if (window.containsAllMention(text) && !(await confirmAllMention())) {
+      input.focus();
+      return;
+    }
     const announceBox = document.getElementById("chat-announce");
     let data2;
     if (attachedImage) {
@@ -4859,6 +4969,7 @@ async function viewChat(params, query, seq) {
     }
     mergeChatMessages([data2.item]);
     input.value = "";
+    updateComposerHighlight();
     clearAttachment();
     if (announceBox) announceBox.checked = false;
     chatState.replyTo = null;
