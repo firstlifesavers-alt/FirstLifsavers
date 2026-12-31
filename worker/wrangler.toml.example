@@ -1,0 +1,36 @@
+# First LifeSavers portal API — Cloudflare Worker configuration example.
+# Copy to wrangler.toml and fill in your own values:
+#   cp wrangler.toml.example wrangler.toml
+# Then create the resources and paste their IDs below:
+#   wrangler d1 create firstlifesavers-portal
+#   wrangler r2 bucket create firstlifesavers-proofs
+#   wrangler d1 execute firstlifesavers-portal --remote --file=schema.sql
+# Set secrets (never put real secret values in this file):
+#   wrangler secret put SETUP_CODE       # one-time code for first-admin setup
+#   wrangler secret put RESEND_API_KEY   # optional; without it email stays queued
+# Deploy:
+#   wrangler deploy
+
+name = "firstlifesavers-portal-api"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "firstlifesavers-portal"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+[[r2_buckets]]
+binding = "PROOFS"
+bucket_name = "firstlifesavers-proofs"
+
+[vars]
+# Comma-separated list of frontend origins allowed by CORS.
+# (localhost on any port is always allowed for development.)
+ALLOWED_ORIGINS = "https://app.firstlifesavers.com,https://firstlifesavers.com,https://www.firstlifesavers.com,https://firstlifesavers-alt.github.io"
+# Sender address for outgoing email (must be a verified Resend domain).
+EMAIL_FROM = "First LifeSavers <portal@firstlifesavers.com>"
+# Where admin notifications (e.g. token requests) are sent.
+ADMIN_EMAIL = "admin@firstlifesavers.com"
+# Public portal URL, used in claim links and emails (no trailing slash).
+PORTAL_URL = "https://app.firstlifesavers.com"

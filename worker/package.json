@@ -1,0 +1,12 @@
+{
+  "description": "First LifeSavers portal backend (Cloudflare Worker + D1 + R2). No dependencies.",
+  "name": "firstlifesavers-portal-api",
+  "private": true,
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev",
+    "test": "node --test \"../tests/*.test.js\""
+  },
+  "type": "module",
+  "version": "1.0.0"
+}

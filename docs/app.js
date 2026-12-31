@@ -1,0 +1,2235 @@
+/* ==========================================================================
+   First LifeSavers Portal — single-page app (vanilla JS, no dependencies)
+   Served as static files (GitHub Pages), possibly from a subfolder such as
+   /portal/, so every path here is relative and routing is hash-based.
+
+   API: see API-CONTRACT.md. Base URL comes from config.js
+   (window.PORTAL_CONFIG.API_BASE). Auth token lives in localStorage and is
+   sent as "Authorization: Bearer <token>".
+
+   SECURITY: every piece of user/API data rendered into HTML goes through
+   esc(). Never interpolate raw data into innerHTML.
+   ========================================================================== */
+"use strict";
+
+/* ------------------------------ Config/state ----------------------------- */
+
+const API_BASE = ((window.PORTAL_CONFIG || {}).API_BASE || "").replace(/\/+$/, "");
+const TOKEN_KEY = "fls_portal_token";
+const USER_KEY = "fls_portal_user";
+
+const state = {
+  token: localStorage.getItem(TOKEN_KEY) || null,
+  user: null,
+};
+try {
+  state.user = JSON.parse(localStorage.getItem(USER_KEY) || "null");
+} catch (e) {
+  state.user = null;
+}
+let flashMsg = null; // one-shot success/info message shown above next view
+
+function saveSession(token, user) {
+  state.token = token;
+  state.user = user;
+  localStorage.setItem(TOKEN_KEY, token);
+  localStorage.setItem(USER_KEY, JSON.stringify(user));
+}
+function saveUser(user) {
+  state.user = user;
+  localStorage.setItem(USER_KEY, JSON.stringify(user));
+}
+function clearSession() {
+  state.token = null;
+  state.user = null;
+  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(USER_KEY);
+}
+function flash(message) {
+  flashMsg = message;
+}
+
+/* ------------------------------- Escaping -------------------------------- */
+
+/** Escape any value for safe interpolation into HTML text/attributes. */
+function esc(value) {
+  return String(value == null ? "" : value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/* ------------------------------- API client ------------------------------ */
+
+class ApiError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+}
+
+/**
+ * Call the portal API.
+ * opts: { method, body (object -> JSON), formData (FormData, multipart),
+ *         auth (default true) }
+ * Throws ApiError with the API's {error} message. On 401 the session is
+ * cleared and the user is sent back to the login view.
+ */
+async function api(path, opts) {
+  opts = opts || {};
+  const headers = {};
+  let body;
+  if (opts.formData) {
+    body = opts.formData; // browser sets multipart boundary; don't set type
+  } else if (opts.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    body = JSON.stringify(opts.body);
+  }
+  if (opts.auth !== false && state.token) {
+    headers["Authorization"] = "Bearer " + state.token;
+  }
+  let res;
+  try {
+    res = await fetch(API_BASE + path, {
+      method: opts.method || "GET",
+      headers: headers,
+      body: body,
+    });
+  } catch (e) {
+    throw new ApiError(
+      "Could not reach the portal server. Check your connection and try again.", 0);
+  }
+  const data = await res.json().catch(function () { return {}; });
+  if (!res.ok) {
+    if (res.status === 401 && opts.auth !== false) {
+      clearSession();
+      if (!location.hash.startsWith("#/login")) location.hash = "#/login";
+    }
+    throw new ApiError(data.error || ("Request failed (" + res.status + ")."), res.status);
+  }
+  return data;
+}
+
+/** Fetch a binary file (qualification proof) with auth and trigger download. */
+async function downloadProof(qualificationId, filename) {
+  const res = await fetch(
+    API_BASE + "/api/admin/qualifications/" +
+      encodeURIComponent(qualificationId) + "/proof",
+    { headers: { Authorization: "Bearer " + state.token } });
+  if (!res.ok) {
+    const data = await res.json().catch(function () { return {}; });
+    throw new ApiError(data.error || "Could not download proof file.", res.status);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename || "proof";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(function () { URL.revokeObjectURL(url); }, 5000);
+}
+
+/* ---------------------------- Date formatting ---------------------------- */
+
+/** "2027-03-05" -> "Mar 5, 2027" (parsed as a local date, no TZ shift). */
+function fmtDate(value) {
+  if (!value) return "—";
+  const m = String(value).slice(0, 10).match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return String(value);
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  return d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+}
+
+/** ISO datetime -> "Sat, Mar 6, 2027, 9:00 AM". */
+function fmtDateTime(value) {
+  if (!value) return "—";
+  const d = new Date(value);
+  if (isNaN(d)) return String(value);
+  return d.toLocaleString(undefined, {
+    weekday: "short", month: "short", day: "numeric", year: "numeric",
+    hour: "numeric", minute: "2-digit",
+  });
+}
+
+/** Value for <input type="datetime-local"> from an ISO string. */
+function toLocalInputValue(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d)) return "";
+  const pad = function (n) { return String(n).padStart(2, "0"); };
+  return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) +
+    "T" + pad(d.getHours()) + ":" + pad(d.getMinutes());
+}
+
+function todayISO() {
+  const d = new Date();
+  const pad = function (n) { return String(n).padStart(2, "0"); };
+  return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate());
+}
+
+function daysUntil(dateOnly) {
+  if (!dateOnly) return null;
+  const m = String(dateOnly).slice(0, 10).match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return null;
+  const target = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  return Math.round((target - today) / 86400000);
+}
+
+/* -------------------------------- Badges --------------------------------- */
+
+/** Certificate expiry badge: Active green / Expiring soon amber /
+    Expired red / Revoked gray. */
+function certBadge(cert) {
+  if (cert.status === "revoked") return '<span class="badge gray">Revoked</span>';
+  const days = daysUntil(cert.expiry_date);
+  if (cert.status === "expired" || (days !== null && days < 0)) {
+    return '<span class="badge red">Expired</span>';
+  }
+  if (days !== null && days <= 90) {
+    const label = days === 0 ? "Expires today" : "Expires in " + days + "d";
+    return '<span class="badge amber">' + esc(label) + "</span>";
+  }
+  return '<span class="badge green">Active</span>';
+}
+
+const STATUS_BADGES = {
+  active: "green", approved: "green", confirmed: "green", open: "green",
+  scheduled: "green", sent: "green", valid: "green",
+  pending: "amber", waitlisted: "amber", queued: "amber",
+  suspended: "red", rejected: "red", expired: "red", cancelled: "red",
+  failed: "red", revoked: "gray", completed: "gray", filled: "gray",
+  closed: "gray",
+};
+function statusBadge(status) {
+  if (!status) return "";
+  const cls = STATUS_BADGES[status] || "gray";
+  const label = status.charAt(0).toUpperCase() + status.slice(1);
+  return '<span class="badge ' + cls + '">' + esc(label) + "</span>";
+}
+
+/* --------------------------- Small HTML helpers -------------------------- */
+
+const LOGO_SVG =
+  '<svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true">' +
+  '<rect width="32" height="32" rx="7" fill="#D3213A"/>' +
+  '<path d="M13 6h6v7h7v6h-7v7h-6v-7H6v-6h7z" fill="#fff"/></svg>';
+
+function loadingHtml() {
+  return '<div class="spinner" role="status" aria-label="Loading"></div>' +
+    '<p class="loading-text">Loading…</p>';
+}
+function emptyHtml(title, text) {
+  return '<div class="card empty"><h2>' + esc(title) + "</h2>" +
+    (text ? "<p>" + esc(text) + "</p>" : "") + "</div>";
+}
+function pageHead(title, actionsHtml) {
+  return '<div class="page-head"><h1>' + esc(title) + "</h1>" +
+    (actionsHtml ? '<div class="btn-row">' + actionsHtml + "</div>" : "") + "</div>";
+}
+/** Filter tabs. items: [{href,label,active}] — hrefs are hash routes we build. */
+function tabsHtml(items) {
+  return '<nav class="tabs">' + items.map(function (t) {
+    return '<a href="' + esc(t.href) + '"' + (t.active ? ' class="active"' : "") +
+      ">" + esc(t.label) + "</a>";
+  }).join("") + "</nav>";
+}
+function optionsHtml(items, selected, placeholder) {
+  let html = placeholder ? '<option value="">' + esc(placeholder) + "</option>" : "";
+  html += items.map(function (it) {
+    const sel = String(it.value) === String(selected == null ? "" : selected)
+      ? " selected" : "";
+    return '<option value="' + esc(it.value) + '"' + sel + ">" + esc(it.label) + "</option>";
+  }).join("");
+  return html;
+}
+function fieldHtml(label, inputHtml, hint) {
+  return '<div class="field"><label>' + esc(label) + "</label>" + inputHtml +
+    (hint ? '<div class="hint">' + esc(hint) + "</div>" : "") + "</div>";
+}
+function inputHtml(name, type, value, attrs) {
+  return '<input type="' + esc(type || "text") + '" name="' + esc(name) +
+    '" value="' + esc(value == null ? "" : value) + '"' + (attrs || "") + ">";
+}
+
+
+/** IDs from <select>/dataset are strings; send numbers back as numbers when
+    the ID is numeric, otherwise pass the string through unchanged. */
+function idValue(value) {
+  const n = Number(value);
+  return Number.isInteger(n) && String(n) === String(value).trim() ? n : value;
+}
+
+/* ------------------------------ Form helpers ----------------------------- */
+
+/** Collect named form fields into an object; empty strings are dropped
+    unless keepEmpty is set (PATCH forms that may clear a field). */
+function collect(form, keepEmpty) {
+  const out = {};
+  new FormData(form).forEach(function (value, key) {
+    if (value instanceof File) return;
+    const v = String(value).trim();
+    if (v === "" && !keepEmpty) return;
+    out[key] = v;
+  });
+  return out;
+}
+
+function showAlert(box, type, message) {
+  if (!box) return;
+  box.className = "alert " + type;
+  box.textContent = message;
+  box.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
+/**
+ * Wire a form: prevent default, disable submit button while handler runs,
+ * show API errors in the form's .alert box. Handler may return a success
+ * message string to display, or navigate/flash itself.
+ */
+function bindForm(form, handler) {
+  if (!form) return;
+  form.addEventListener("submit", async function (ev) {
+    ev.preventDefault();
+    const alertBox = form.querySelector(".alert");
+    const btn = form.querySelector('button[type="submit"]');
+    const btnText = btn ? btn.textContent : "";
+    if (btn) { btn.disabled = true; btn.textContent = "Working…"; }
+    try {
+      const message = await handler(form);
+      if (typeof message === "string" && message) {
+        showAlert(alertBox, "success", message);
+      }
+    } catch (err) {
+      showAlert(alertBox, "error", err.message || "Something went wrong.");
+    } finally {
+      if (btn && document.body.contains(btn)) {
+        btn.disabled = false;
+        btn.textContent = btnText;
+      }
+    }
+  });
+}
+
+/** Confirm dialog for destructive actions (suspend / revoke / reject …). */
+function confirmAction(message) {
+  return window.confirm(message);
+}
+
+/** Run an async action, then refresh the current view; alert on error. */
+async function actAndRefresh(fn, successMessage) {
+  try {
+    await fn();
+    if (successMessage) flash(successMessage);
+    route();
+  } catch (err) {
+    window.alert(err.message || "Something went wrong.");
+  }
+}
+
+/* ------------------------------ App shell/nav ---------------------------- */
+
+function navItemsFor(user) {
+  if (!user) {
+    return [
+      { href: "classes.html", label: "Classes", external: true },
+      { href: "#/login", label: "Log in" },
+    ];
+  }
+  if (user.role === "admin") {
+    // One login: the admin is also an instructor. Show the admin tools AND
+    // the full instructor nav (no separate instructor account needed).
+    // Students/Certificates/Classes lists show everyone for admin, with his
+    // own records included; issuing uses all types and no tokens.
+    return [
+      { href: "#/dashboard", label: "Dashboard" },
+      { href: "#/admin/instructors", label: "Instructors" },
+      { href: "#/admin/qualifications", label: "Qualification approvals" },
+      { href: "#/admin/certificate-types", label: "Cert types" },
+      { href: "#/admin/emails", label: "Email" },
+      { href: "#/issue", label: "Issue certificate" },
+      { href: "#/students", label: "My students" },
+      { href: "#/certificates", label: "My certificates" },
+      { href: "#/classes", label: "My classes" },
+      { href: "#/my/qualifications", label: "My qualifications" },
+      { href: "#/jobs", label: "Jobs" },
+      { href: "#/directory", label: "Directory" },
+      { href: "#/account", label: "Account" },
+    ];
+  }
+  if (user.role === "instructor") {
+    return [
+      { href: "#/dashboard", label: "Dashboard" },
+      { href: "#/issue", label: "Issue certificate" },
+      { href: "#/students", label: "My students" },
+      { href: "#/certificates", label: "Certificates" },
+      { href: "#/classes", label: "My classes" },
+      { href: "#/my/qualifications", label: "Qualifications" },
+      { href: "#/jobs", label: "Jobs" },
+      { href: "#/directory", label: "Directory" },
+      { href: "#/tokens", label: "Tokens" },
+      { href: "#/account", label: "Account" },
+    ];
+  }
+  // student: deliberately minimal — certificates, password, log out.
+  return [
+    { href: "#/dashboard", label: "See my certificates" },
+    { href: "#/account", label: "Change password" },
+  ];
+}
+
+function renderShell(currentPath) {
+  const user = state.user;
+  const nav = navItemsFor(user).map(function (item) {
+    const active = !item.external && currentPath === item.href.slice(1);
+    return '<a href="' + esc(item.href) + '"' + (active ? ' class="active"' : "") +
+      ">" + esc(item.label) + "</a>";
+  }).join("");
+  const userChip = user
+    ? '<span class="user-chip"><strong>' + esc(user.name) + "</strong> · " +
+      esc(user.role) + '</span><button type="button" class="nav-link" id="logout-btn">Log out</button>'
+    : "";
+  document.getElementById("app").innerHTML =
+    '<header class="site-header no-print"><div class="bar">' +
+      '<a class="wordmark" href="#/dashboard"><span class="mark">' + LOGO_SVG +
+      '</span>First LifeSavers <span class="portal-tag">Portal</span></a>' +
+      '<nav class="main-nav" aria-label="Main">' + nav + userChip + "</nav>" +
+    "</div></header>" +
+    '<main class="page" id="view"></main>' +
+    '<footer class="site-footer no-print">First LifeSavers — CPR / AED / First Aid / BLS training.</footer>';
+  const logoutBtn = document.getElementById("logout-btn");
+  if (logoutBtn) {
+    logoutBtn.addEventListener("click", async function () {
+      try { await api("/api/auth/logout", { method: "POST", body: {} }); }
+      catch (e) { /* session may already be gone; log out locally anyway */ }
+      clearSession();
+      location.hash = "#/login";
+      route();
+    });
+  }
+}
+
+function setView(html) {
+  const view = document.getElementById("view");
+  const flashHtml = flashMsg
+    ? '<div class="alert success" role="status">' + esc(flashMsg) + "</div>" : "";
+  flashMsg = null;
+  view.innerHTML = flashHtml + html;
+}
+function setLoading() { setView(loadingHtml()); }
+function setError(err) {
+  setView('<div class="alert error" role="alert">' +
+    esc(err.message || "Something went wrong.") + "</div>" +
+    '<p><button type="button" class="btn ghost" onclick="location.reload()">Reload</button></p>');
+}
+
+/* --------------------------------- Router -------------------------------- */
+/* Hash routes, e.g. #/students/12, #/certificates?filter=expiring30,
+   #/claim?token=abc. roles: null = public, "auth" = any logged-in user,
+   otherwise an array of allowed roles. */
+
+const ROUTES = [
+  { pattern: /^\/login$/, handler: viewLogin, roles: null },
+  { pattern: /^\/signup-instructor$/, handler: viewSignupInstructor, roles: null },
+  { pattern: /^\/claim$/, handler: viewClaim, roles: null },
+  { pattern: /^\/setup$/, handler: viewSetup, roles: null },
+  { pattern: /^\/verify(?:\/([^/]+))?$/, handler: viewVerify, roles: null },
+  { pattern: /^\/?$/, handler: viewDashboard, roles: "auth" },
+  { pattern: /^\/dashboard$/, handler: viewDashboard, roles: "auth" },
+  { pattern: /^\/account$/, handler: viewAccount, roles: "auth" },
+  { pattern: /^\/certificate\/([^/]+)$/, handler: viewCertificate, roles: "auth" },
+  // Admin
+  { pattern: /^\/admin\/instructors$/, handler: viewAdminInstructors, roles: ["admin"] },
+  { pattern: /^\/admin\/qualifications$/, handler: viewAdminQualifications, roles: ["admin"] },
+  { pattern: /^\/admin\/certificate-types$/, handler: viewAdminCertTypes, roles: ["admin"] },
+  { pattern: /^\/admin\/emails$/, handler: viewAdminEmails, roles: ["admin"] },
+  // Instructor (+ admin where the API allows)
+  { pattern: /^\/my\/qualifications$/, handler: viewMyQualifications, roles: ["instructor", "admin"] },
+  { pattern: /^\/tokens$/, handler: viewTokens, roles: ["instructor"] },
+  { pattern: /^\/directory$/, handler: viewDirectory, roles: ["instructor", "admin"] },
+  { pattern: /^\/issue$/, handler: viewIssueCertificate, roles: ["instructor", "admin"] },
+  { pattern: /^\/students$/, handler: viewStudents, roles: ["instructor", "admin"] },
+  { pattern: /^\/students\/([^/]+)$/, handler: viewStudentDetail, roles: ["instructor", "admin"] },
+  { pattern: /^\/certificates$/, handler: viewCertificates, roles: "auth" },
+  { pattern: /^\/classes$/, handler: viewClasses, roles: ["instructor", "admin"] },
+  { pattern: /^\/classes\/([^/]+)$/, handler: viewClassDetail, roles: ["instructor", "admin"] },
+  { pattern: /^\/jobs$/, handler: viewJobs, roles: ["instructor", "admin"] },
+];
+
+function parseHash() {
+  let hash = location.hash.replace(/^#/, "");
+  if (!hash) hash = "/dashboard";
+  const qIndex = hash.indexOf("?");
+  const path = qIndex === -1 ? hash : hash.slice(0, qIndex);
+  const query = new URLSearchParams(qIndex === -1 ? "" : hash.slice(qIndex + 1));
+  return { path: path, query: query };
+}
+
+let routeSeq = 0; // guards against slow views overwriting a newer navigation
+
+async function route() {
+  const seq = ++routeSeq;
+  const parsed = parseHash();
+  const path = parsed.path;
+
+  // Refresh the cached user once per navigation when we have a token but
+  // no user (e.g. first load with only a token in storage).
+  if (state.token && !state.user) {
+    try {
+      const me = await api("/api/auth/me");
+      saveUser(me.user);
+    } catch (e) { /* api() already cleared the session on 401 */ }
+  }
+
+  let match = null;
+  let params = [];
+  for (const r of ROUTES) {
+    const m = path.match(r.pattern);
+    if (m) { match = r; params = m.slice(1).map(decodeURIComponent); break; }
+  }
+
+  renderShell(path);
+
+  if (!match) {
+    setView(emptyHtml("Page not found", "That page doesn't exist in the portal.") +
+      '<p style="text-align:center"><a class="btn" href="#/dashboard">Go to dashboard</a></p>');
+    return;
+  }
+  // Logged-in users don't need the auth screens.
+  if (state.user && ["/login", "/signup-instructor", "/setup"].includes(path)) {
+    location.hash = "#/dashboard";
+    return;
+  }
+  if (match.roles !== null && !state.user) {
+    location.hash = "#/login";
+    return;
+  }
+  if (Array.isArray(match.roles) && !match.roles.includes(state.user.role)) {
+    setView(emptyHtml("Not available",
+      "Your account (" + state.user.role + ") doesn't have access to this page."));
+    return;
+  }
+  try {
+    await match.handler(params, parsed.query, seq);
+  } catch (err) {
+    if (seq === routeSeq) setError(err);
+  }
+}
+
+/** True while this navigation is still the latest (check after awaits). */
+function stillCurrent(seq) { return seq === routeSeq; }
+
+window.addEventListener("hashchange", route);
+
+/* ------------------------------ Auth views ------------------------------- */
+
+function authCard(title, innerHtml) {
+  return '<div class="auth-wrap"><div class="card"><h1>' + esc(title) + "</h1>" +
+    innerHtml + "</div></div>";
+}
+
+function viewLogin(params, query) {
+  // Students arrive here via the prominent "See my certificates" entry
+  // (classes.html / landing links use #/login?as=student).
+  const asStudent = query && query.get("as") === "student";
+  const studentPanel =
+    '<section class="card student-entry">' +
+      "<h2>Students</h2>" +
+      '<p class="muted">Got a certificate from First LifeSavers? View, download ' +
+      "and print it here.</p>" +
+      '<a class="btn block btn-large" href="#/claim">See my certificates</a>' +
+      '<p class="small muted" style="margin-top:.6rem">First time? That button ' +
+      "emails you a link to set your password. Already set up? Log in below.</p>" +
+    "</section>";
+  setView(
+    '<div class="auth-wrap">' +
+    (asStudent ? studentPanel : "") +
+    '<div class="card"><h1>' + (asStudent ? "Student log in" : "Log in") + "</h1>" +
+    '<form id="login-form" novalidate><div class="alert" role="alert"></div>' +
+    fieldHtml("Email", inputHtml("email", "email", "", ' required autocomplete="email"')) +
+    fieldHtml("Password", inputHtml("password", "password", "", ' required autocomplete="current-password"')) +
+    '<button type="submit" class="btn block">Log in</button></form>' +
+    '<hr style="border:0;border-top:1px solid var(--border);margin:1.2rem 0">' +
+    '<p class="small">New instructor? <a href="#/signup-instructor">Apply for an instructor account</a></p>' +
+    '<p class="small">Just looking for a class? <a href="classes.html">See upcoming classes</a></p>' +
+    "</div>" +
+    (asStudent ? "" : studentPanel) +
+    "</div>");
+  bindForm(document.getElementById("login-form"), async function (form) {
+    const data = collect(form);
+    const res = await api("/api/auth/login", { method: "POST", body: data, auth: false });
+    saveSession(res.token, res.user);
+    // Students land straight on their certificates; staff on the dashboard.
+    flash(res.user.role === "student"
+      ? "Here are your certificates, " + res.user.name + "."
+      : "Welcome back, " + res.user.name + ".");
+    location.hash = "#/dashboard";
+    route();
+  });
+}
+
+function viewSignupInstructor() {
+  setView(authCard("Instructor signup",
+    '<p class="muted">Apply for an instructor account. An admin reviews every ' +
+    'application before you can log in and issue certificates.</p>' +
+    '<form id="signup-form" novalidate><div class="alert" role="alert"></div>' +
+    fieldHtml("Full name", inputHtml("name", "text", "", ' required autocomplete="name"')) +
+    fieldHtml("Email", inputHtml("email", "email", "", ' required autocomplete="email"')) +
+    fieldHtml("Phone", inputHtml("phone", "tel", "", ' autocomplete="tel"')) +
+    fieldHtml("Password", inputHtml("password", "password", "", ' required autocomplete="new-password"')) +
+    '<button type="submit" class="btn block">Submit application</button></form>' +
+    '<p class="small" style="margin-top:1rem">Already approved? <a href="#/login">Log in</a></p>'));
+  bindForm(document.getElementById("signup-form"), async function (form) {
+    const res = await api("/api/auth/signup-instructor",
+      { method: "POST", body: collect(form), auth: false });
+    form.reset();
+    return res.message ||
+      "Application received. You'll be able to log in once an admin approves your account.";
+  });
+}
+
+function viewClaim(params, query) {
+  const token = query.get("token") || "";
+  if (token) {
+    // Arrived from the claim email link: set a password to finish.
+    setView(authCard("See my certificates",
+      '<p class="muted">Choose a password to access your certificates.</p>' +
+      '<form id="claim-form" novalidate><div class="alert" role="alert"></div>' +
+      fieldHtml("Your name (optional)", inputHtml("name", "text", "", ' autocomplete="name"')) +
+      fieldHtml("New password", inputHtml("password", "password", "", ' required autocomplete="new-password"')) +
+      '<button type="submit" class="btn block">Create my account</button></form>'));
+    bindForm(document.getElementById("claim-form"), async function (form) {
+      const data = collect(form);
+      data.token = token;
+      const res = await api("/api/auth/student-claim",
+        { method: "POST", body: data, auth: false });
+      saveSession(res.token, res.user);
+      flash("Your student account is ready — here are your certificates.");
+      location.hash = "#/dashboard";
+      route();
+    });
+    return;
+  }
+  setView(authCard("See my certificates",
+    '<p class="muted">Enter the email your certificate was issued to and we\'ll ' +
+    'email you a link to set a password and see/print your certificates.</p>' +
+    '<form id="claim-request-form" novalidate><div class="alert" role="alert"></div>' +
+    fieldHtml("Email", inputHtml("email", "email", "", ' required autocomplete="email"')) +
+    '<button type="submit" class="btn block">Email me a claim link</button></form>' +
+    '<p class="small" style="margin-top:1rem">Already claimed? <a href="#/login">Log in</a></p>'));
+  bindForm(document.getElementById("claim-request-form"), async function (form) {
+    const res = await api("/api/auth/student-claim-request",
+      { method: "POST", body: collect(form), auth: false });
+    form.reset();
+    return res.message ||
+      "If a student record exists for that email, a claim link is on its way.";
+  });
+}
+
+function viewSetup() {
+  setView(authCard("First admin setup",
+    '<p class="muted">One-time setup: create the first admin account using the ' +
+    'setup code configured on the server.</p>' +
+    '<form id="setup-form" novalidate><div class="alert" role="alert"></div>' +
+    fieldHtml("Setup code", inputHtml("setup_code", "password", "", ' required autocomplete="off"')) +
+    fieldHtml("Full name", inputHtml("name", "text", "", ' required autocomplete="name"')) +
+    fieldHtml("Email", inputHtml("email", "email", "", ' required autocomplete="email"')) +
+    fieldHtml("Password", inputHtml("password", "password", "", ' required autocomplete="new-password"')) +
+    '<button type="submit" class="btn block">Create admin account</button></form>' +
+    '<p class="small" style="margin-top:1rem">Already set up? <a href="#/login">Log in</a></p>'));
+  bindForm(document.getElementById("setup-form"), async function (form) {
+    await api("/api/setup/first-admin",
+      { method: "POST", body: collect(form), auth: false });
+    flash("Admin account created. Log in to continue.");
+    location.hash = "#/login";
+    route();
+  });
+}
+
+function viewAccount() {
+  const u = state.user;
+  setView(pageHead(state.user.role === "student" ? "Change password" : "Account") +
+    '<div class="grid cols-2">' +
+    '<section class="card"><h2>Your details</h2><dl class="kv">' +
+      "<dt>Name</dt><dd>" + esc(u.name) + "</dd>" +
+      "<dt>Email</dt><dd>" + esc(u.email) + "</dd>" +
+      "<dt>Phone</dt><dd>" + esc(u.phone || "—") + "</dd>" +
+      "<dt>Role</dt><dd>" + esc(u.role) + "</dd>" +
+      (u.role === "instructor"
+        ? "<dt>Certificate mode</dt><dd>" + esc(u.certificate_mode || "—") + "</dd>" +
+          "<dt>Token balance</dt><dd>" + esc(u.token_balance == null ? "—" : u.token_balance) + "</dd>"
+        : "") +
+    "</dl></section>" +
+    '<section class="card"><h2>Change password</h2>' +
+      '<form id="password-form" novalidate><div class="alert" role="alert"></div>' +
+      fieldHtml("Current password", inputHtml("current_password", "password", "", ' required autocomplete="current-password"')) +
+      fieldHtml("New password", inputHtml("new_password", "password", "", ' required autocomplete="new-password"')) +
+      '<button type="submit" class="btn">Change password</button></form></section>' +
+    "</div>");
+  bindForm(document.getElementById("password-form"), async function (form) {
+    await api("/api/auth/change-password", { method: "POST", body: collect(form) });
+    form.reset();
+    return "Password changed.";
+  });
+}
+
+/** Public certificate verification by serial (linked from printed certs). */
+async function viewVerify(params) {
+  const serial = params[0] || "";
+  setView('<div class="auth-wrap"><div class="card"><h1>Verify a certificate</h1>' +
+    '<form id="verify-form" novalidate><div class="alert" role="alert"></div>' +
+    fieldHtml("Certificate serial", inputHtml("serial", "text", serial, ' required'),
+      "Printed on the certificate, e.g. FL-2026-000123.") +
+    '<button type="submit" class="btn block">Verify</button></form>' +
+    '<div id="verify-result" style="margin-top:1rem"></div></div></div>');
+  const result = document.getElementById("verify-result");
+  async function check(value) {
+    result.innerHTML = loadingHtml();
+    try {
+      const cert = await api("/api/certificates/verify/" + encodeURIComponent(value),
+        { auth: false });
+      result.innerHTML =
+        '<div class="alert ' + (cert.valid ? "success" : "error") + '">' +
+        (cert.valid ? "This certificate is valid." : "This certificate is not currently valid.") +
+        "</div><dl class=\"kv\">" +
+        "<dt>Student</dt><dd>" + esc(cert.student_name) + "</dd>" +
+        "<dt>Certificate</dt><dd>" + esc(cert.type_name) + "</dd>" +
+        "<dt>Organization</dt><dd>" + esc(cert.organization || "—") + "</dd>" +
+        "<dt>Issued</dt><dd>" + esc(fmtDate(cert.issue_date)) + "</dd>" +
+        "<dt>Expires</dt><dd>" + esc(fmtDate(cert.expiry_date)) + "</dd>" +
+        "<dt>Status</dt><dd>" + statusBadge(cert.status) + "</dd></dl>";
+    } catch (err) {
+      result.innerHTML = '<div class="alert error" role="alert">' + esc(err.message) + "</div>";
+    }
+  }
+  bindForm(document.getElementById("verify-form"), async function (form) {
+    await check(collect(form).serial);
+  });
+  if (serial) check(serial);
+}
+
+/* ------------------------- Shared list renderers ------------------------- */
+
+/** Certificates table used by admin/instructor/student lists. */
+function certificatesTable(certs, opts) {
+  opts = opts || {};
+  if (!certs.length) return '<p class="muted">No certificates found.</p>';
+  const rows = certs.map(function (c) {
+    const actions = ['<a class="btn small ghost" href="#/certificate/' + esc(c.id) + '">Print</a>'];
+    if (opts.canManage && c.status !== "revoked") {
+      actions.push('<button type="button" class="btn small secondary" data-cert-renew="' +
+        esc(c.id) + '">Renew</button>');
+      actions.push('<button type="button" class="btn small danger-ghost" data-cert-revoke="' +
+        esc(c.id) + '">Revoke</button>');
+    }
+    return "<tr>" +
+      "<td><strong>" + esc(c.student_name) + "</strong>" +
+        (c.student_email ? '<br><span class="muted small">' + esc(c.student_email) + "</span>" : "") + "</td>" +
+      "<td>" + esc(c.type_name) +
+        (c.organization ? '<br><span class="muted small">' + esc(c.organization) + "</span>" : "") + "</td>" +
+      (opts.showInstructor ? "<td>" + esc(c.instructor_name || "—") + "</td>" : "") +
+      "<td>" + esc(fmtDate(c.issue_date)) + "</td>" +
+      "<td>" + esc(fmtDate(c.expiry_date)) + "</td>" +
+      "<td>" + certBadge(c) + "</td>" +
+      '<td class="small muted">' + esc(c.serial || "") + "</td>" +
+      '<td><div class="btn-row">' + actions.join("") + "</div></td></tr>";
+  }).join("");
+  return '<div class="table-wrap"><table><thead><tr>' +
+    "<th>Student</th><th>Certificate</th>" +
+    (opts.showInstructor ? "<th>Instructor</th>" : "") +
+    "<th>Issued</th><th>Expires</th><th>Status</th><th>Serial</th><th></th>" +
+    "</tr></thead><tbody>" + rows + "</tbody></table></div>";
+}
+
+/** Wire Renew/Revoke buttons inside a container (certificates table). */
+function wireCertActions(container) {
+  container.querySelectorAll("[data-cert-renew]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      const issueDate = window.prompt(
+        "Renewal issue date (YYYY-MM-DD). Leave as-is for today:", todayISO());
+      if (issueDate === null) return;
+      actAndRefresh(async function () {
+        await api("/api/certificates/" + encodeURIComponent(btn.dataset.certRenew) + "/renew",
+          { method: "POST", body: issueDate ? { issue_date: issueDate } : {} });
+      }, "Certificate renewed. A copy was emailed to the student.");
+    });
+  });
+  container.querySelectorAll("[data-cert-revoke]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      if (!confirmAction("Revoke this certificate? It will no longer be valid. " +
+          "If a token was charged, it is refunded.")) return;
+      actAndRefresh(async function () {
+        await api("/api/certificates/" + encodeURIComponent(btn.dataset.certRevoke) + "/revoke",
+          { method: "POST", body: {} });
+      }, "Certificate revoked.");
+    });
+  });
+}
+
+function statCard(label, value, href, alertWhenPositive) {
+  const alert = alertWhenPositive && Number(value) > 0 ? " alert" : "";
+  const inner = '<div class="num">' + esc(value == null ? "—" : value) + "</div>" +
+    '<div class="label">' + esc(label) + "</div>";
+  return href
+    ? '<a class="card stat-card' + alert + '" href="' + esc(href) + '">' + inner + "</a>"
+    : '<div class="card stat-card' + alert + '">' + inner + "</div>";
+}
+
+/* ------------------------------- Dashboards ------------------------------ */
+
+async function viewDashboard(params, query, seq) {
+  const role = state.user.role;
+  if (role === "admin") return viewAdminDashboard(seq);
+  if (role === "instructor") return viewInstructorDashboard(seq);
+  return viewStudentDashboard(seq);
+}
+
+async function viewAdminDashboard(seq) {
+  setLoading();
+  const data = await api("/api/admin/dashboard");
+  if (!stillCurrent(seq)) return;
+  const c = data.counts || {};
+  setView(pageHead("Admin dashboard",
+      '<a class="btn" href="#/issue">Issue certificate</a>' +
+      '<a class="btn secondary" href="#/students">My students</a>' +
+      '<a class="btn secondary" href="#/certificates">My certificates</a>' +
+      '<a class="btn secondary" href="#/classes">My classes</a>') +
+    '<p class="muted">You are logged in as admin and instructor in one account — ' +
+    "use the instructor links above to teach and issue certificates (all types, no tokens).</p>" +
+    '<div class="grid stats">' +
+      statCard("Pending instructors", c.pending_instructors, "#/admin/instructors?status=pending", true) +
+      statCard("Pending qualifications", c.pending_qualifications, "#/admin/qualifications?status=pending", true) +
+      statCard("Instructors", c.instructors, "#/admin/instructors") +
+      statCard("Students", c.students, "#/students") +
+      statCard("Certificates", c.certificates, "#/certificates") +
+      statCard("Expiring in 30 days", c.expiring30, "#/certificates?filter=expiring30", true) +
+      statCard("Expired", c.expired, "#/certificates?filter=expired") +
+      statCard("Open jobs", c.open_jobs, "#/jobs") +
+      statCard("Upcoming classes", c.upcoming_classes, "#/classes") +
+      statCard("Queued emails", c.queued_emails, "#/admin/emails?status=queued", true) +
+    "</div>");
+}
+
+async function viewInstructorDashboard(seq) {
+  setLoading();
+  const results = await Promise.all([
+    api("/api/my/tokens"),
+    api("/api/certificates?filter=expiring30"),
+    api("/api/my/qualifications"),
+  ]);
+  if (!stillCurrent(seq)) return;
+  const tokens = results[0];
+  const expiring = results[1].items || [];
+  const quals = results[2].items || [];
+  const approved = quals.filter(function (q) { return q.status === "approved"; });
+  // Keep the cached user (nav/account) in sync with token state.
+  saveUser(Object.assign({}, state.user,
+    { token_balance: tokens.balance, certificate_mode: tokens.mode }));
+  setView(pageHead("Welcome, " + state.user.name,
+      '<a class="btn" href="#/issue">Issue certificate</a>') +
+    '<div class="grid stats">' +
+      statCard(tokens.mode === "tokens" ? "Token balance" : "Certificate mode",
+        tokens.mode === "tokens" ? tokens.balance : "Free", "#/tokens",
+        tokens.mode === "tokens" && tokens.balance === 0) +
+      statCard("Approved qualifications", approved.length, "#/my/qualifications") +
+      statCard("Certificates expiring in 30 days", expiring.length,
+        "#/certificates?filter=expiring30", true) +
+    "</div>" +
+    '<section class="card"><h2>Expiring soon</h2>' +
+      (expiring.length
+        ? certificatesTable(expiring, { canManage: true })
+        : '<p class="muted">None of your certificates expire in the next 30 days.</p>') +
+    "</section>" +
+    (approved.length === 0
+      ? '<div class="alert info">You have no approved qualifications yet, so you ' +
+        'can\'t issue certificates. <a href="#/my/qualifications">Submit a qualification</a> ' +
+        "with proof for admin approval.</div>"
+      : ""));
+  wireCertActions(document.getElementById("view"));
+}
+
+async function viewStudentDashboard(seq) {
+  setLoading();
+  const data = await api("/api/certificates?filter=all");
+  if (!stillCurrent(seq)) return;
+  const certs = data.items || [];
+  setView(pageHead("See my certificates") +
+    (certs.length
+      ? '<section class="card">' + certificatesTable(certs, {}) + "</section>"
+      : emptyHtml("No certificates yet",
+          "When an instructor issues you a certificate, it will appear here.")));
+}
+
+/* ----------------------------- Admin: instructors ------------------------ */
+
+async function viewAdminInstructors(params, query, seq) {
+  setLoading();
+  const status = query.get("status") || "";
+  const results = await Promise.all([
+    api("/api/admin/instructors" + (status ? "?status=" + encodeURIComponent(status) : "")),
+    api("/api/admin/settings"),
+  ]);
+  if (!stillCurrent(seq)) return;
+  const instructors = results[0].items || [];
+  const settings = results[1] || {};
+
+  const tabs = ["", "pending", "active", "suspended", "rejected"].map(function (s) {
+    return {
+      href: "#/admin/instructors" + (s ? "?status=" + s : ""),
+      label: s ? s.charAt(0).toUpperCase() + s.slice(1) : "All",
+      active: status === s,
+    };
+  });
+
+  const rows = instructors.map(function (ins) {
+    const quals = (ins.qualifications || []).map(function (q) {
+      return esc(q.type_name) + " (" + esc(q.organization || "—") + ", " + esc(q.status) + ")";
+    }).join("<br>") || '<span class="muted">None</span>';
+    const actions = [];
+    if (ins.status === "pending") {
+      actions.push('<button type="button" class="btn small" data-ins-approve="' + esc(ins.id) + '">Approve</button>');
+      actions.push('<button type="button" class="btn small danger-ghost" data-ins-reject="' + esc(ins.id) + '">Reject</button>');
+    }
+    if (ins.status === "active") {
+      actions.push('<button type="button" class="btn small danger-ghost" data-ins-suspend="' + esc(ins.id) + '">Suspend</button>');
+    }
+    if (ins.status === "suspended") {
+      actions.push('<button type="button" class="btn small" data-ins-reactivate="' + esc(ins.id) + '">Reactivate</button>');
+    }
+    actions.push('<button type="button" class="btn small ghost" data-ins-tokens="' + esc(ins.id) +
+      '" data-ins-name="' + esc(ins.name) + '">Grant tokens</button>');
+    actions.push('<button type="button" class="btn small ghost" data-ins-edit="' + esc(ins.id) +
+      '" data-ins-name="' + esc(ins.name) + '" data-ins-phone="' + esc(ins.phone || "") + '">Edit</button>');
+    return "<tr>" +
+      "<td><strong>" + esc(ins.name) + "</strong><br><span class=\"muted small\">" +
+        esc(ins.email) + (ins.phone ? "<br>" + esc(ins.phone) : "") + "</span></td>" +
+      "<td>" + statusBadge(ins.status) + "</td>" +
+      '<td class="small">' + quals + "</td>" +
+      "<td>" +
+        '<select data-ins-mode="' + esc(ins.id) + '" aria-label="Certificate mode for ' + esc(ins.name) + '">' +
+          optionsHtml([
+            { value: "free", label: "Free" },
+            { value: "tokens", label: "Tokens" },
+          ], ins.certificate_mode || "free") +
+        "</select>" +
+        '<div class="small muted" style="margin-top:.3rem">Balance: <strong>' +
+          esc(ins.token_balance == null ? 0 : ins.token_balance) + "</strong></div>" +
+      "</td>" +
+      "<td>" +
+        '<label class="checkbox-row"><input type="checkbox" data-ins-directory="' + esc(ins.id) + '"' +
+          (ins.can_see_directory ? " checked" : "") + "> Can see directory</label>" +
+      "</td>" +
+      '<td><div class="btn-row">' + actions.join("") + "</div></td></tr>";
+  }).join("");
+
+  setView(pageHead("Instructors") + tabsHtml(tabs) +
+    '<section class="card"><h2>Directory visibility</h2>' +
+      '<label class="checkbox-row"><input type="checkbox" id="global-directory"' +
+        (settings.instructors_can_see_directory ? " checked" : "") +
+        "> Instructors can see the instructor directory (global setting)</label>" +
+      '<p class="hint muted small">An instructor sees the directory only when this ' +
+      "global setting AND their personal “Can see directory” flag are both on.</p></section>" +
+    '<section class="card"><h2>Add instructor</h2>' +
+      '<form id="add-instructor-form" novalidate><div class="alert" role="alert"></div>' +
+      '<div class="form-grid">' +
+        fieldHtml("Full name *", inputHtml("name", "text", "", " required")) +
+        fieldHtml("Email *", inputHtml("email", "email", "", " required")) +
+        fieldHtml("Phone", inputHtml("phone", "tel")) +
+        fieldHtml("Password", inputHtml("password", "password"),
+          "Leave blank to generate a temporary password (shown once).") +
+        fieldHtml("Certificate mode",
+          '<select name="certificate_mode">' +
+            optionsHtml([{ value: "free", label: "Free" }, { value: "tokens", label: "Tokens" }], "free") +
+          "</select>") +
+      "</div>" +
+      '<button type="submit" class="btn">Add instructor</button></form></section>' +
+    '<section class="card">' +
+      (instructors.length
+        ? '<div class="table-wrap"><table><thead><tr><th>Instructor</th><th>Status</th>' +
+          "<th>Qualifications</th><th>Certificates</th><th>Directory</th><th>Actions</th>" +
+          "</tr></thead><tbody>" + rows + "</tbody></table></div>"
+        : '<p class="muted">No instructors in this list.</p>') +
+    "</section>");
+
+  const view = document.getElementById("view");
+
+  document.getElementById("global-directory").addEventListener("change", function (ev) {
+    actAndRefresh(async function () {
+      await api("/api/admin/settings", {
+        method: "PATCH",
+        body: { instructors_can_see_directory: ev.target.checked },
+      });
+    }, "Directory setting saved.");
+  });
+
+  bindForm(document.getElementById("add-instructor-form"), async function (form) {
+    const res = await api("/api/admin/instructors",
+      { method: "POST", body: collect(form) });
+    flash(res.temp_password
+      ? "Instructor created. Temporary password (shown once — share it securely): " + res.temp_password
+      : "Instructor created.");
+    route();
+  });
+
+  function instructorAction(attr, path, confirmMsg, doneMsg) {
+    view.querySelectorAll("[" + attr + "]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        if (confirmMsg && !confirmAction(confirmMsg)) return;
+        actAndRefresh(async function () {
+          await api("/api/admin/instructors/" +
+            encodeURIComponent(btn.getAttribute(attr)) + path,
+            { method: "POST", body: {} });
+        }, doneMsg);
+      });
+    });
+  }
+  instructorAction("data-ins-approve", "/approve", null, "Instructor approved.");
+  instructorAction("data-ins-reject", "/reject",
+    "Reject this instructor application?", "Application rejected.");
+  instructorAction("data-ins-suspend", "/suspend",
+    "Suspend this instructor? They will not be able to log in.", "Instructor suspended.");
+  instructorAction("data-ins-reactivate", "/reactivate", null, "Instructor reactivated.");
+
+  view.querySelectorAll("[data-ins-mode]").forEach(function (select) {
+    select.addEventListener("change", function () {
+      actAndRefresh(async function () {
+        await api("/api/admin/instructors/" + encodeURIComponent(select.dataset.insMode),
+          { method: "PATCH", body: { certificate_mode: select.value } });
+      }, "Certificate mode updated.");
+    });
+  });
+  view.querySelectorAll("[data-ins-directory]").forEach(function (box) {
+    box.addEventListener("change", function () {
+      actAndRefresh(async function () {
+        await api("/api/admin/instructors/" + encodeURIComponent(box.dataset.insDirectory),
+          { method: "PATCH", body: { can_see_directory: box.checked } });
+      }, "Directory visibility updated.");
+    });
+  });
+  view.querySelectorAll("[data-ins-tokens]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      const amountRaw = window.prompt(
+        "Tokens to grant to " + btn.dataset.insName +
+        " (use a negative number to correct a balance):", "8");
+      if (amountRaw === null) return;
+      const amount = parseInt(amountRaw, 10);
+      if (isNaN(amount) || amount === 0) { window.alert("Enter a non-zero whole number."); return; }
+      const note = window.prompt("Note (optional, e.g. payment reference):", "") || "";
+      actAndRefresh(async function () {
+        await api("/api/admin/instructors/" + encodeURIComponent(btn.dataset.insTokens) + "/tokens",
+          { method: "POST", body: { amount: amount, note: note } });
+      }, "Tokens updated.");
+    });
+  });
+  view.querySelectorAll("[data-ins-edit]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      const name = window.prompt("Instructor name:", btn.dataset.insName);
+      if (name === null) return;
+      const phone = window.prompt("Phone:", btn.dataset.insPhone);
+      if (phone === null) return;
+      actAndRefresh(async function () {
+        await api("/api/admin/instructors/" + encodeURIComponent(btn.dataset.insEdit),
+          { method: "PATCH", body: { name: name.trim(), phone: phone.trim() } });
+      }, "Instructor updated.");
+    });
+  });
+}
+
+/* --------------------------- Admin: qualifications ----------------------- */
+
+async function viewAdminQualifications(params, query, seq) {
+  setLoading();
+  const status = query.get("status") || "pending";
+  const results = await Promise.all([
+    api("/api/admin/qualifications" + (status ? "?status=" + encodeURIComponent(status) : "")),
+    api("/api/admin/instructors?status=active"),
+    api("/api/certificate-types?all=1"),
+  ]);
+  if (!stillCurrent(seq)) return;
+  const quals = results[0].items || [];
+  const instructors = results[1].items || [];
+  const types = results[2].items || [];
+
+  const tabs = ["pending", "approved", "rejected", ""].map(function (s) {
+    return {
+      href: "#/admin/qualifications?status=" + s,
+      label: s ? s.charAt(0).toUpperCase() + s.slice(1) : "All",
+      active: status === s,
+    };
+  });
+
+  const rows = quals.map(function (q) {
+    const actions = [];
+    if (q.has_proof) {
+      actions.push('<button type="button" class="btn small ghost" data-qual-proof="' + esc(q.id) +
+        '" data-qual-file="' + esc(q.proof_filename || "proof") + '">Download proof</button>');
+    }
+    if (q.status === "pending") {
+      actions.push('<button type="button" class="btn small" data-qual-approve="' + esc(q.id) + '">Approve</button>');
+      actions.push('<button type="button" class="btn small danger-ghost" data-qual-reject="' + esc(q.id) + '">Reject</button>');
+    }
+    return "<tr>" +
+      "<td><strong>" + esc(q.instructor_name) + "</strong></td>" +
+      "<td>" + esc(q.type_name) + "</td>" +
+      "<td>" + esc(q.organization || "—") + "</td>" +
+      "<td>" + esc(fmtDate(q.expiry_date)) + "</td>" +
+      "<td>" + statusBadge(q.status) +
+        (q.admin_note ? '<br><span class="muted small">' + esc(q.admin_note) + "</span>" : "") + "</td>" +
+      "<td>" + esc(fmtDate(q.created_at)) + "</td>" +
+      '<td><div class="btn-row">' + actions.join("") + "</div></td></tr>";
+  }).join("");
+
+  setView(pageHead("Qualifications") + tabsHtml(tabs) +
+    '<section class="card"><h2>Directly assign a qualification</h2>' +
+      '<p class="muted small">Creates an approved qualification immediately, no proof needed.</p>' +
+      '<form id="assign-qual-form" novalidate><div class="alert" role="alert"></div>' +
+      '<div class="form-grid">' +
+        fieldHtml("Instructor *",
+          '<select name="instructor_id" required>' + optionsHtml(
+            instructors.map(function (i) { return { value: i.id, label: i.name + " (" + i.email + ")" }; }),
+            "", "Choose instructor…") + "</select>") +
+        fieldHtml("Certificate type *",
+          '<select name="certificate_type_id" required>' + optionsHtml(
+            types.map(function (t) { return { value: t.id, label: t.name }; }),
+            "", "Choose type…") + "</select>") +
+        fieldHtml("Organization *", inputHtml("organization", "text", "", ' required placeholder="AHA / Red Cross"')) +
+        fieldHtml("Qualification expiry", inputHtml("expiry_date", "date")) +
+      "</div>" +
+      '<button type="submit" class="btn">Assign qualification</button></form></section>' +
+    '<section class="card">' +
+      (quals.length
+        ? '<div class="table-wrap"><table><thead><tr><th>Instructor</th><th>Type</th>' +
+          "<th>Organization</th><th>Expires</th><th>Status</th><th>Submitted</th><th>Actions</th>" +
+          "</tr></thead><tbody>" + rows + "</tbody></table></div>"
+        : '<p class="muted">No qualifications in this list.</p>') +
+    "</section>");
+
+  bindForm(document.getElementById("assign-qual-form"), async function (form) {
+    const data = collect(form);
+    data.instructor_id = idValue(data.instructor_id);
+    data.certificate_type_id = idValue(data.certificate_type_id);
+    await api("/api/admin/qualifications", { method: "POST", body: data });
+    flash("Qualification assigned.");
+    route();
+  });
+
+  const view = document.getElementById("view");
+  view.querySelectorAll("[data-qual-proof]").forEach(function (btn) {
+    btn.addEventListener("click", async function () {
+      try {
+        await downloadProof(btn.dataset.qualProof, btn.dataset.qualFile);
+      } catch (err) {
+        window.alert(err.message);
+      }
+    });
+  });
+  function qualDecision(attr, path, confirmMsg, doneMsg) {
+    view.querySelectorAll("[" + attr + "]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        if (confirmMsg && !confirmAction(confirmMsg)) return;
+        const note = window.prompt("Admin note (optional):", "");
+        if (note === null) return;
+        actAndRefresh(async function () {
+          await api("/api/admin/qualifications/" +
+            encodeURIComponent(btn.getAttribute(attr)) + path,
+            { method: "POST", body: note ? { admin_note: note } : {} });
+        }, doneMsg);
+      });
+    });
+  }
+  qualDecision("data-qual-approve", "/approve", null, "Qualification approved.");
+  qualDecision("data-qual-reject", "/reject",
+    "Reject this qualification?", "Qualification rejected.");
+}
+
+/* ------------------------- Admin: certificate types ---------------------- */
+
+async function viewAdminCertTypes(params, query, seq) {
+  setLoading();
+  const data = await api("/api/certificate-types?all=1");
+  if (!stillCurrent(seq)) return;
+  const types = data.items || [];
+  const editId = query.get("edit") || "";
+  const editing = types.find(function (t) { return String(t.id) === editId; }) || null;
+
+  const rows = types.map(function (t) {
+    return "<tr><td><strong>" + esc(t.name) + "</strong>" +
+        (t.description ? '<br><span class="muted small">' + esc(t.description) + "</span>" : "") + "</td>" +
+      "<td>" + esc(t.code || "—") + "</td>" +
+      "<td>" + esc(t.validity_months) + " months</td>" +
+      "<td>" + (t.active
+        ? '<span class="badge green">Active</span>'
+        : '<span class="badge gray">Inactive</span>') + "</td>" +
+      '<td><div class="btn-row">' +
+        '<a class="btn small ghost" href="#/admin/certificate-types?edit=' + esc(t.id) + '">Edit</a>' +
+        '<button type="button" class="btn small ' + (t.active ? "danger-ghost" : "secondary") +
+          '" data-type-toggle="' + esc(t.id) + '" data-type-active="' + (t.active ? "1" : "0") + '">' +
+          (t.active ? "Deactivate" : "Reactivate") + "</button>" +
+      "</div></td></tr>";
+  }).join("");
+
+  setView(pageHead("Certificate types") +
+    '<section class="card"><h2>' + (editing ? "Edit type" : "Add certificate type") + "</h2>" +
+      '<form id="type-form" novalidate><div class="alert" role="alert"></div>' +
+      '<div class="form-grid">' +
+        fieldHtml("Name *", inputHtml("name", "text", editing ? editing.name : "", " required"),
+          "e.g. CPR/AED, BLS, First Aid") +
+        fieldHtml("Code", inputHtml("code", "text", editing ? editing.code : "")) +
+        fieldHtml("Validity (months) *",
+          inputHtml("validity_months", "number", editing ? editing.validity_months : 24, ' required min="1"')) +
+        fieldHtml("Description", inputHtml("description", "text", editing ? editing.description : "")) +
+      "</div>" +
+      '<div class="btn-row"><button type="submit" class="btn">' +
+        (editing ? "Save changes" : "Add type") + "</button>" +
+        (editing ? '<a class="btn ghost" href="#/admin/certificate-types">Cancel edit</a>' : "") +
+      "</div></form></section>" +
+    '<section class="card">' +
+      (types.length
+        ? '<div class="table-wrap"><table><thead><tr><th>Name</th><th>Code</th>' +
+          "<th>Validity</th><th>Status</th><th>Actions</th></tr></thead><tbody>" +
+          rows + "</tbody></table></div>"
+        : '<p class="muted">No certificate types yet. Add the first one above.</p>') +
+    "</section>");
+
+  bindForm(document.getElementById("type-form"), async function (form) {
+    const data = collect(form, true);
+    data.validity_months = Number(data.validity_months);
+    if (editing) {
+      await api("/api/admin/certificate-types/" + encodeURIComponent(editing.id),
+        { method: "PATCH", body: data });
+      flash("Certificate type saved.");
+      location.hash = "#/admin/certificate-types";
+    } else {
+      await api("/api/admin/certificate-types", { method: "POST", body: data });
+      flash("Certificate type added.");
+    }
+    route();
+  });
+
+  document.getElementById("view").querySelectorAll("[data-type-toggle]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      const makeActive = btn.dataset.typeActive !== "1";
+      if (!makeActive && !confirmAction(
+        "Deactivate this certificate type? Instructors won't be able to issue it.")) return;
+      actAndRefresh(async function () {
+        await api("/api/admin/certificate-types/" + encodeURIComponent(btn.dataset.typeToggle),
+          { method: "PATCH", body: { active: makeActive } });
+      }, makeActive ? "Type reactivated." : "Type deactivated.");
+    });
+  });
+}
+
+/* ----------------------------- Admin: email ------------------------------ */
+
+async function viewAdminEmails(params, query, seq) {
+  setLoading();
+  const status = query.get("status") || "";
+  const data = await api("/api/admin/emails" +
+    (status ? "?status=" + encodeURIComponent(status) : ""));
+  if (!stillCurrent(seq)) return;
+  const emails = Array.isArray(data) ? data : (data.items || []);
+
+  const tabs = ["", "queued", "sent", "failed"].map(function (s) {
+    return {
+      href: "#/admin/emails" + (s ? "?status=" + s : ""),
+      label: s ? s.charAt(0).toUpperCase() + s.slice(1) : "All",
+      active: status === s,
+    };
+  });
+
+  const rows = emails.map(function (e) {
+    return "<tr><td>" + esc(e.to_email) + "</td>" +
+      "<td>" + esc(e.subject) +
+        (e.body_preview ? '<br><span class="muted small">' + esc(e.body_preview) + "</span>" : "") + "</td>" +
+      "<td>" + statusBadge(e.status) +
+        (e.error ? '<br><span class="small" style="color:var(--red)">' + esc(e.error) + "</span>" : "") + "</td>" +
+      "<td>" + esc(e.provider || "—") + "</td>" +
+      "<td>" + esc(fmtDateTime(e.created_at)) + "</td>" +
+      "<td>" + esc(e.sent_at ? fmtDateTime(e.sent_at) : "—") + "</td></tr>";
+  }).join("");
+
+  setView(pageHead("Email outbox",
+      '<button type="button" class="btn" id="process-emails">Send queued emails now</button>') +
+    tabsHtml(tabs) +
+    '<section class="card">' +
+      (emails.length
+        ? '<div class="table-wrap"><table><thead><tr><th>To</th><th>Subject</th>' +
+          "<th>Status</th><th>Provider</th><th>Queued</th><th>Sent</th></tr></thead><tbody>" +
+          rows + "</tbody></table></div>"
+        : '<p class="muted">No emails in this list.</p>') +
+    "</section>");
+
+  document.getElementById("process-emails").addEventListener("click", function (ev) {
+    ev.target.disabled = true;
+    actAndRefresh(async function () {
+      const res = await api("/api/admin/emails/process", { method: "POST", body: {} });
+      flash("Email processing done: " + (res.sent || 0) + " sent, " +
+        (res.failed || 0) + " failed, " + (res.skipped || 0) + " skipped.");
+    });
+  });
+}
+
+/* ------------------------- Instructor: qualifications -------------------- */
+
+async function viewMyQualifications(params, query, seq) {
+  setLoading();
+  const results = await Promise.all([
+    api("/api/my/qualifications"),
+    api("/api/certificate-types"),
+  ]);
+  if (!stillCurrent(seq)) return;
+  const quals = results[0].items || [];
+  const types = results[1].items || [];
+
+  const rows = quals.map(function (q) {
+    const days = daysUntil(q.expiry_date);
+    const expiryNote = q.status === "approved" && days !== null && days < 0
+      ? ' <span class="badge red">Expired</span>'
+      : q.status === "approved" && days !== null && days <= 90
+        ? ' <span class="badge amber">Expires in ' + esc(days) + "d</span>" : "";
+    return "<tr><td><strong>" + esc(q.type_name) + "</strong></td>" +
+      "<td>" + esc(q.organization || "—") + "</td>" +
+      "<td>" + esc(fmtDate(q.expiry_date)) + expiryNote + "</td>" +
+      "<td>" + statusBadge(q.status) +
+        (q.admin_note ? '<br><span class="muted small">' + esc(q.admin_note) + "</span>" : "") + "</td>" +
+      "<td>" + esc(fmtDate(q.created_at)) + "</td></tr>";
+  }).join("");
+
+  setView(pageHead("My qualifications") +
+    '<section class="card"><h2>Submit a qualification</h2>' +
+      '<p class="muted small">Upload proof of your instructor certification ' +
+      "(PDF, JPG, PNG or WebP, up to 8 MB). An admin approves it before you can " +
+      "issue that certificate type.</p>" +
+      '<form id="qual-form" novalidate><div class="alert" role="alert"></div>' +
+      '<div class="form-grid">' +
+        fieldHtml("Certificate type *",
+          '<select name="certificate_type_id" required>' + optionsHtml(
+            types.map(function (t) { return { value: t.id, label: t.name }; }),
+            "", "Choose type…") + "</select>") +
+        fieldHtml("Organization *",
+          inputHtml("organization", "text", "", ' required placeholder="AHA / Red Cross"')) +
+        fieldHtml("Qualification expiry", inputHtml("expiry_date", "date")) +
+        fieldHtml("Proof file *",
+          '<input type="file" name="proof" required accept=".pdf,.jpg,.jpeg,.png,.webp">') +
+      "</div>" +
+      '<button type="submit" class="btn">Submit for approval</button></form></section>' +
+    '<section class="card"><h2>Your qualifications</h2>' +
+      (quals.length
+        ? '<div class="table-wrap"><table><thead><tr><th>Type</th><th>Organization</th>' +
+          "<th>Expires</th><th>Status</th><th>Submitted</th></tr></thead><tbody>" +
+          rows + "</tbody></table></div>"
+        : '<p class="muted">No qualifications yet. Submit your first one above.</p>') +
+    "</section>");
+
+  bindForm(document.getElementById("qual-form"), async function (form) {
+    const fileInput = form.querySelector('input[name="proof"]');
+    if (!fileInput.files.length) throw new Error("Please attach a proof file.");
+    if (fileInput.files[0].size > 8 * 1024 * 1024) {
+      throw new Error("Proof file is larger than 8 MB.");
+    }
+    const formData = new FormData(form);
+    // Drop empty optional fields so the API doesn't see blank strings.
+    if (!formData.get("expiry_date")) formData.delete("expiry_date");
+    await api("/api/my/qualifications", { method: "POST", formData: formData });
+    flash("Qualification submitted. An admin will review it.");
+    route();
+  });
+}
+
+/* ------------------------------ Instructor: tokens ----------------------- */
+
+async function viewTokens(params, query, seq) {
+  setLoading();
+  const data = await api("/api/my/tokens");
+  if (!stillCurrent(seq)) return;
+  saveUser(Object.assign({}, state.user,
+    { token_balance: data.balance, certificate_mode: data.mode }));
+  const ledger = data.items || [];
+  const rows = ledger.map(function (entry) {
+    const delta = Number(entry.delta);
+    return "<tr><td>" + esc(fmtDateTime(entry.created_at)) + "</td>" +
+      '<td><strong style="color:' + (delta >= 0 ? "var(--green)" : "var(--red)") + '">' +
+        esc((delta > 0 ? "+" : "") + delta) + "</strong></td>" +
+      "<td>" + esc(entry.reason || "—") + "</td>" +
+      "<td>" + esc(entry.certificate_id || "—") + "</td></tr>";
+  }).join("");
+
+  setView(pageHead("Tokens") +
+    '<div class="grid stats">' +
+      statCard("Token balance", data.balance) +
+      statCard("Certificate mode", data.mode === "tokens" ? "Tokens (1 per certificate)" : "Free") +
+    "</div>" +
+    (data.mode === "tokens"
+      ? '<section class="card"><h2>Request more tokens</h2>' +
+        '<form id="token-request-form" novalidate><div class="alert" role="alert"></div>' +
+        '<div class="form-grid">' +
+          fieldHtml("How many tokens?", inputHtml("amount", "number", 8, ' required min="1"')) +
+          fieldHtml("Note", inputHtml("note", "text", "", ' placeholder="e.g. paid by Zelle"')) +
+        "</div>" +
+        '<button type="submit" class="btn">Send request to admin</button></form></section>'
+      : '<div class="alert info">Your account is in free mode — issuing certificates ' +
+        "doesn't use tokens.</div>") +
+    '<section class="card"><h2>Token history</h2>' +
+      (ledger.length
+        ? '<div class="table-wrap"><table><thead><tr><th>When</th><th>Change</th>' +
+          "<th>Reason</th><th>Certificate</th></tr></thead><tbody>" + rows + "</tbody></table></div>"
+        : '<p class="muted">No token activity yet.</p>') +
+    "</section>");
+
+  const form = document.getElementById("token-request-form");
+  if (form) {
+    bindForm(form, async function (f) {
+      const data2 = collect(f);
+      data2.amount = Number(data2.amount);
+      await api("/api/my/tokens/request", { method: "POST", body: data2 });
+      f.reset();
+      return "Request sent. The admin will add tokens after payment.";
+    });
+  }
+}
+
+/* -------------------------------- Directory ------------------------------ */
+
+async function viewDirectory(params, query, seq) {
+  setLoading();
+  let data;
+  try {
+    data = await api("/api/directory");
+  } catch (err) {
+    if (!stillCurrent(seq)) return;
+    if (err.status === 403) {
+      setView(pageHead("Instructor directory") +
+        emptyHtml("Directory not available",
+          "The admin hasn't enabled directory access for your account."));
+      return;
+    }
+    throw err;
+  }
+  if (!stillCurrent(seq)) return;
+  const people = data.items || [];
+  const cards = people.map(function (p) {
+    const quals = (p.qualifications || []).map(function (q) {
+      return '<span class="badge navy">' + esc(q.type_name) +
+        (q.organization ? " · " + esc(q.organization) : "") + "</span>";
+    }).join(" ");
+    return '<article class="card" style="margin-bottom:0"><h3>' + esc(p.name) + "</h3>" +
+      (p.phone ? '<p class="muted small">' + esc(p.phone) + "</p>" : "") +
+      "<p>" + (quals || '<span class="muted small">No approved qualifications listed.</span>') + "</p></article>";
+  }).join("");
+  setView(pageHead("Instructor directory") +
+    (people.length
+      ? '<div class="grid cols-3">' + cards + "</div>"
+      : emptyHtml("No instructors listed", "Nobody is in the directory yet.")));
+}
+
+/* --------------------------------- Students ------------------------------ */
+
+async function viewStudents(params, query, seq) {
+  setLoading();
+  const search = query.get("search") || "";
+  const isAdmin = state.user.role === "admin";
+  const requests = [
+    api("/api/students" + (search ? "?search=" + encodeURIComponent(search) : "")),
+  ];
+  if (isAdmin) requests.push(api("/api/admin/instructors?status=active"));
+  const results = await Promise.all(requests);
+  if (!stillCurrent(seq)) return;
+  const students = results[0].items || [];
+  const instructors = isAdmin ? (results[1].items || []) : [];
+
+  const rows = students.map(function (s) {
+    return "<tr><td><strong>" + esc(s.name) + "</strong></td>" +
+      "<td>" + esc(s.email || "—") + "</td>" +
+      "<td>" + esc(s.phone || "—") + "</td>" +
+      (isAdmin ? "<td>" + esc(s.instructor_name || "—") + "</td>" : "") +
+      "<td>" + esc(fmtDate(s.created_at)) + "</td>" +
+      '<td><a class="btn small ghost" href="#/students/' + esc(s.id) + '">Open</a></td></tr>';
+  }).join("");
+
+  setView(pageHead(isAdmin ? "Students" : "My students",
+      '<a class="btn" href="#/issue">Issue certificate</a>') +
+    '<form class="toolbar" id="student-search">' +
+      '<input type="search" name="search" class="search-box" placeholder="Search name, email or phone…" value="' +
+        esc(search) + '">' +
+      '<button type="submit" class="btn secondary">Search</button>' +
+      (search ? '<a class="btn ghost" href="#/students">Clear</a>' : "") +
+    "</form>" +
+    '<section class="card"><h2>Add student</h2>' +
+      '<form id="add-student-form" novalidate><div class="alert" role="alert"></div>' +
+      '<div class="form-grid">' +
+        fieldHtml("Full name *", inputHtml("name", "text", "", " required")) +
+        fieldHtml("Email", inputHtml("email", "email")) +
+        fieldHtml("Phone", inputHtml("phone", "tel")) +
+        (isAdmin
+          ? fieldHtml("Owning instructor",
+              '<select name="instructor_id">' + optionsHtml(
+                instructors.map(function (i) { return { value: i.id, label: i.name }; }),
+                "", "None (admin)") + "</select>")
+          : "") +
+      "</div>" +
+      '<button type="submit" class="btn">Add student</button></form></section>' +
+    '<section class="card">' +
+      (students.length
+        ? '<div class="table-wrap"><table><thead><tr><th>Name</th><th>Email</th><th>Phone</th>' +
+          (isAdmin ? "<th>Instructor</th>" : "") +
+          "<th>Added</th><th></th></tr></thead><tbody>" + rows + "</tbody></table></div>"
+        : '<p class="muted">No students found.</p>') +
+    "</section>");
+
+  document.getElementById("student-search").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    const value = ev.target.search.value.trim();
+    location.hash = "#/students" + (value ? "?search=" + encodeURIComponent(value) : "");
+  });
+  bindForm(document.getElementById("add-student-form"), async function (form) {
+    const data = collect(form);
+    if (data.instructor_id) data.instructor_id = idValue(data.instructor_id);
+    const res = await api("/api/students", { method: "POST", body: data });
+    flash("Student added.");
+    if (res.item && res.item.id) location.hash = "#/students/" + res.item.id;
+    route();
+  });
+}
+
+async function viewStudentDetail(params, query, seq) {
+  setLoading();
+  const id = params[0];
+  const data = await api("/api/students/" + encodeURIComponent(id));
+  if (!stillCurrent(seq)) return;
+  const s = data.item || {};
+  const certs = data.certificates || [];
+  const notes = data.notes || [];
+  const classes = data.classes || [];
+
+  const notesHtml = notes.length
+    ? notes.map(function (n) {
+        return '<div class="list-item"><div class="main"><p>' + esc(n.body) + "</p>" +
+          '<p class="muted small">' + esc(n.author_name || "") + " · " +
+          esc(fmtDateTime(n.created_at)) + "</p></div></div>";
+      }).join("")
+    : '<p class="muted">No notes yet.</p>';
+
+  const classesHtml = classes.length
+    ? classes.map(function (cl) {
+        return '<div class="list-item"><div class="main"><strong>' + esc(cl.title) +
+          '</strong><br><span class="muted small">' + esc(fmtDateTime(cl.starts_at)) +
+          (cl.location ? " · " + esc(cl.location) : "") + "</span></div>" +
+          statusBadge(cl.status) + "</div>";
+      }).join("")
+    : '<p class="muted">Not enrolled in any classes.</p>';
+
+  setView(pageHead(s.name || "Student",
+      '<a class="btn" href="#/issue?student_id=' + esc(s.id) + '">Issue certificate</a>' +
+      '<a class="btn ghost" href="#/students">All students</a>') +
+    '<div class="grid cols-2">' +
+    '<section class="card"><h2>Details</h2>' +
+      '<form id="edit-student-form" novalidate><div class="alert" role="alert"></div>' +
+      fieldHtml("Full name", inputHtml("name", "text", s.name, " required")) +
+      fieldHtml("Email", inputHtml("email", "email", s.email)) +
+      fieldHtml("Phone", inputHtml("phone", "tel", s.phone)) +
+      '<button type="submit" class="btn secondary">Save details</button></form>' +
+      '<dl class="kv" style="margin-top:1rem">' +
+        (s.instructor_name ? "<dt>Instructor</dt><dd>" + esc(s.instructor_name) + "</dd>" : "") +
+        "<dt>Added</dt><dd>" + esc(fmtDate(s.created_at)) + "</dd></dl></section>" +
+    '<section class="card"><h2>Notes</h2>' + notesHtml +
+      '<form id="note-form" novalidate style="margin-top:1rem"><div class="alert" role="alert"></div>' +
+      fieldHtml("Add a note", '<textarea name="body" required placeholder="e.g. Needs evening class, paid in full…"></textarea>') +
+      '<button type="submit" class="btn">Add note</button></form></section>' +
+    "</div>" +
+    '<section class="card"><h2>Certificates</h2>' +
+      certificatesTable(certs, { canManage: true, showInstructor: state.user.role === "admin" }) +
+    "</section>" +
+    '<section class="card"><h2>Classes</h2>' + classesHtml + "</section>");
+
+  bindForm(document.getElementById("edit-student-form"), async function (form) {
+    await api("/api/students/" + encodeURIComponent(id),
+      { method: "PATCH", body: collect(form, true) });
+    flash("Student details saved.");
+    route();
+  });
+  bindForm(document.getElementById("note-form"), async function (form) {
+    await api("/api/students/" + encodeURIComponent(id) + "/notes",
+      { method: "POST", body: collect(form) });
+    flash("Note added.");
+    route();
+  });
+  wireCertActions(document.getElementById("view"));
+}
+
+/* --------------------------- Issue certificate --------------------------- */
+/* Instructor: type limited to approved, unexpired qualifications; token
+   rules apply. Admin (who also acts as an instructor with the same login):
+   ALL active types, no qualification limit, no tokens shown or deducted. */
+
+async function viewIssueCertificate(params, query, seq) {
+  setLoading();
+  const isAdmin = state.user.role === "admin";
+  const requests = [api("/api/students")];
+  if (isAdmin) {
+    requests.push(api("/api/certificate-types"));
+  } else {
+    requests.push(api("/api/my/qualifications"), api("/api/my/tokens"));
+  }
+  const results = await Promise.all(requests);
+  if (!stillCurrent(seq)) return;
+  const students = results[0].items || [];
+
+  let typeOptions = [];
+  let tokenNote = "";
+  if (isAdmin) {
+    typeOptions = (results[1].items || []).map(function (t) {
+      return { value: t.id, label: t.name };
+    });
+    tokenNote = '<div class="alert info">Admin issuing: every active certificate ' +
+      "type is available and no tokens are used.</div>";
+  } else {
+    const quals = (results[1].items || []).filter(function (q) {
+      const days = daysUntil(q.expiry_date);
+      return q.status === "approved" && (days === null || days >= 0);
+    });
+    const seen = {};
+    quals.forEach(function (q) {
+      if (!seen[q.certificate_type_id]) {
+        seen[q.certificate_type_id] = true;
+        typeOptions.push({
+          value: q.certificate_type_id,
+          label: q.type_name + (q.organization ? " (" + q.organization + ")" : ""),
+        });
+      }
+    });
+    const tokens = results[2];
+    tokenNote = tokens.mode === "tokens"
+      ? '<div class="alert ' + (tokens.balance > 0 ? "info" : "error") + '">' +
+        "Token balance: <strong>" + esc(tokens.balance) + "</strong> — issuing uses 1 token." +
+        (tokens.balance > 0 ? "" : ' <a href="#/tokens">Request more tokens</a>') + "</div>"
+      : '<div class="alert info">Free mode: issuing certificates doesn\'t use tokens.</div>';
+  }
+
+  const preselectStudent = query.get("student_id") || "";
+  setView(pageHead("Issue certificate") + tokenNote +
+    (typeOptions.length === 0
+      ? emptyHtml("No certificate types available",
+          isAdmin
+            ? "Add an active certificate type first."
+            : "You need an approved, unexpired qualification before issuing. Submit one under Qualifications.")
+      : '<section class="card">' +
+        '<form id="issue-form" novalidate><div class="alert" role="alert"></div>' +
+        '<div class="field"><label>Student</label>' +
+          '<label class="checkbox-row"><input type="radio" name="student_mode" value="existing" checked> Existing student</label>' +
+          '<label class="checkbox-row"><input type="radio" name="student_mode" value="new"> New student</label>' +
+        "</div>" +
+        '<div id="existing-student">' +
+          fieldHtml("Choose student *",
+            '<select name="student_id">' + optionsHtml(
+              students.map(function (s) {
+                return { value: s.id, label: s.name + (s.email ? " (" + s.email + ")" : "") };
+              }), preselectStudent, "Choose student…") + "</select>") +
+        "</div>" +
+        '<div id="new-student" hidden><div class="form-grid">' +
+          fieldHtml("Full name *", inputHtml("new_name", "text")) +
+          fieldHtml("Email", inputHtml("new_email", "email"),
+            "The certificate is emailed here.") +
+          fieldHtml("Phone", inputHtml("new_phone", "tel")) +
+        "</div></div>" +
+        '<div class="form-grid">' +
+          fieldHtml("Certificate type *",
+            '<select name="certificate_type_id" required>' +
+              optionsHtml(typeOptions, "", "Choose type…") + "</select>") +
+          fieldHtml("Issue date", inputHtml("issue_date", "date", todayISO())) +
+          fieldHtml("Organization", inputHtml("organization", "text", "",
+            ' placeholder="AHA / Red Cross"'),
+            isAdmin ? "Shown on the certificate." :
+              "Leave blank to use your qualification's organization.") +
+        "</div>" +
+        '<button type="submit" class="btn">Issue certificate</button>' +
+        "</form></section>"));
+
+  const form = document.getElementById("issue-form");
+  if (!form) return;
+  form.querySelectorAll('input[name="student_mode"]').forEach(function (radio) {
+    radio.addEventListener("change", function () {
+      const isNew = form.student_mode.value === "new";
+      document.getElementById("existing-student").hidden = isNew;
+      document.getElementById("new-student").hidden = !isNew;
+    });
+  });
+  bindForm(form, async function (f) {
+    const data = collect(f);
+    const body = {
+      certificate_type_id: idValue(data.certificate_type_id),
+    };
+    if (data.issue_date) body.issue_date = data.issue_date;
+    if (data.organization) body.organization = data.organization;
+    if (data.student_mode === "new") {
+      if (!data.new_name) throw new Error("Enter the new student's name.");
+      body.new_student = {
+        name: data.new_name, email: data.new_email || "", phone: data.new_phone || "",
+      };
+    } else {
+      if (!data.student_id) throw new Error("Choose a student, or switch to “New student”.");
+      body.student_id = idValue(data.student_id);
+    }
+    const res = await api("/api/certificates", { method: "POST", body: body });
+    flash("Certificate issued and emailed to the student.");
+    if (res.item && res.item.id) location.hash = "#/certificate/" + res.item.id;
+    else location.hash = "#/certificates";
+    route();
+  });
+}
+
+/* ------------------------------ Certificates ----------------------------- */
+
+const CERT_FILTERS = [
+  { value: "all", label: "All" },
+  { value: "active", label: "Active" },
+  { value: "expiring30", label: "Expiring 30d" },
+  { value: "expiring60", label: "Expiring 60d" },
+  { value: "expiring90", label: "Expiring 90d" },
+  { value: "expired", label: "Expired" },
+  { value: "revoked", label: "Revoked" },
+];
+
+async function viewCertificates(params, query, seq) {
+  setLoading();
+  const filter = query.get("filter") || "all";
+  const search = query.get("search") || "";
+  const qs = "?filter=" + encodeURIComponent(filter) +
+    (search ? "&search=" + encodeURIComponent(search) : "");
+  const data = await api("/api/certificates" + qs);
+  if (!stillCurrent(seq)) return;
+  const certs = data.items || [];
+  const role = state.user.role;
+  const title = role === "admin" ? "Certificates (all instructors)"
+    : role === "instructor" ? "My certificates" : "See my certificates";
+
+  const tabs = CERT_FILTERS.map(function (f) {
+    return {
+      href: "#/certificates?filter=" + f.value +
+        (search ? "&search=" + encodeURIComponent(search) : ""),
+      label: f.label,
+      active: filter === f.value,
+    };
+  });
+
+  setView(pageHead(title,
+      role !== "student" ? '<a class="btn" href="#/issue">Issue certificate</a>' : "") +
+    tabsHtml(tabs) +
+    '<form class="toolbar" id="cert-search">' +
+      '<input type="search" name="search" class="search-box" placeholder="Search student, type or serial…" value="' +
+        esc(search) + '">' +
+      '<button type="submit" class="btn secondary">Search</button>' +
+      (search ? '<a class="btn ghost" href="#/certificates?filter=' + esc(filter) + '">Clear</a>' : "") +
+    "</form>" +
+    '<section class="card">' +
+      certificatesTable(certs, {
+        canManage: role !== "student",
+        showInstructor: role === "admin",
+      }) +
+    "</section>");
+
+  document.getElementById("cert-search").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    const value = ev.target.search.value.trim();
+    location.hash = "#/certificates?filter=" + encodeURIComponent(filter) +
+      (value ? "&search=" + encodeURIComponent(value) : "");
+  });
+  wireCertActions(document.getElementById("view"));
+}
+
+/* ------------------------- Certificate print view ------------------------ */
+/* certificateHtml() is the ONE certificate design. certificate-sample.html
+   mirrors this exact markup/classes with demo data for previewing. */
+
+const SEAL_SVG =
+  '<svg class="cert-seal" viewBox="0 0 120 120" role="img" aria-label="First LifeSavers seal">' +
+    '<defs><path id="seal-circle" d="M60,60 m-44,0 a44,44 0 1,1 88,0 a44,44 0 1,1 -88,0"/></defs>' +
+    '<circle cx="60" cy="60" r="58" fill="#182945"/>' +
+    '<circle cx="60" cy="60" r="52" fill="none" stroke="#D3213A" stroke-width="2"/>' +
+    '<circle cx="60" cy="60" r="34" fill="#ffffff"/>' +
+    '<text font-size="10.5" font-weight="700" letter-spacing="2.5" fill="#ffffff">' +
+      '<textPath href="#seal-circle">FIRST LIFESAVERS • CERTIFIED • </textPath></text>' +
+    '<path d="M60 82 C48 70 42 63 42 55 C42 48 47 44 53 44 C57 44 60 47 60 50 ' +
+      'C60 47 63 44 67 44 C73 44 78 48 78 55 C78 63 72 70 60 82 Z" fill="#D3213A"/>' +
+    '<path d="M57 52 h6 v5 h5 v6 h-5 v5 h-6 v-5 h-5 v-6 h5 Z" fill="#ffffff"/>' +
+  "</svg>";
+
+function certificateHtml(cert) {
+  const revoked = cert.status === "revoked";
+  return '<div class="certificate-sheet"><div class="certificate-inner">' +
+    (revoked ? '<div class="cert-stamp">Revoked</div>' : "") +
+    '<img class="cert-logo" src="assets/logo.svg" alt="First LifeSavers">' +
+    '<div class="cert-rule"><span></span><span class="cert-rule-diamond"></span><span></span></div>' +
+    '<h2 class="cert-title">Certificate of Completion</h2>' +
+    '<p class="cert-presented">This is to certify that</p>' +
+    '<div class="cert-name">' + esc(cert.student_name) + "</div>" +
+    '<p class="cert-presented">has successfully completed the requirements for</p>' +
+    '<div class="cert-type">' + esc(cert.type_name) + "</div>" +
+    (cert.organization
+      ? '<p class="cert-org">through <strong>' + esc(cert.organization) + "</strong></p>"
+      : "") +
+    '<div class="certificate-details">' +
+      '<div><div class="label">Issue date</div><div class="value">' +
+        esc(fmtDate(cert.issue_date)) + "</div></div>" +
+      '<div><div class="label">Expiration date</div><div class="value">' +
+        esc(fmtDate(cert.expiry_date)) + "</div></div>" +
+      '<div><div class="label">Instructor</div><div class="value">' +
+        esc(cert.instructor_name || "First LifeSavers") + "</div></div>" +
+      '<div><div class="label">Certificate no.</div><div class="value">' +
+        esc(cert.serial || "—") + "</div></div>" +
+    "</div>" +
+    '<div class="cert-bottom">' +
+      '<div class="cert-signature">' +
+        '<div class="cert-signature-name">' + esc(cert.instructor_name || "") + "</div>" +
+        '<div class="cert-signature-line"></div>' +
+        '<div class="cert-signature-label">Instructor signature</div>' +
+      "</div>" +
+      '<div class="cert-seal-wrap">' + SEAL_SVG + "</div>" +
+      '<div class="cert-verify-box">' +
+        '<div class="cert-verify-title">Verify this certificate</div>' +
+        '<p>Serial <strong>' + esc(cert.serial || "—") + "</strong><br>" +
+        "at firstlifesavers.com/portal<br>(Verify a certificate)</p>" +
+      "</div>" +
+    "</div>" +
+  "</div></div>";
+}
+
+async function viewCertificate(params, query, seq) {
+  setLoading();
+  const data = await api("/api/certificates/" + encodeURIComponent(params[0]));
+  if (!stillCurrent(seq)) return;
+  const cert = data.item || data;
+  setView(
+    '<div class="toolbar no-print">' +
+      '<a class="btn ghost" href="#/certificates">&larr; Certificates</a>' +
+      certBadge(cert) +
+      '<span class="spacer"></span>' +
+      '<button type="button" class="btn" id="print-cert">Print / save PDF</button>' +
+    "</div>" +
+    certificateHtml(cert) +
+    '<p class="muted small no-print" style="text-align:center">' +
+      "Tip: in the print dialog choose Landscape and “Background graphics” " +
+      "for the full design.</p>");
+  document.getElementById("print-cert").addEventListener("click", function () {
+    window.print();
+  });
+}
+
+/* --------------------------------- Classes ------------------------------- */
+/* Instructor: own created/owned classes. Admin: all classes, can assign an
+   owner instructor; a class the admin creates himself shows his own name as
+   owner on the public page (owner_name from the API). */
+
+function classFormHtml(cls, types, instructors, isAdmin) {
+  cls = cls || {};
+  return '<form id="class-form" novalidate><div class="alert" role="alert"></div>' +
+    '<div class="form-grid">' +
+      fieldHtml("Title *", inputHtml("title", "text", cls.title, " required"),
+        "e.g. CPR/AED Certification — Evening") +
+      fieldHtml("Certificate type",
+        '<select name="certificate_type_id">' + optionsHtml(
+          types.map(function (t) { return { value: t.id, label: t.name }; }),
+          cls.certificate_type_id, "No specific type") + "</select>") +
+      fieldHtml("Starts *",
+        inputHtml("starts_at", "datetime-local", toLocalInputValue(cls.starts_at), " required")) +
+      fieldHtml("Ends", inputHtml("ends_at", "datetime-local", toLocalInputValue(cls.ends_at))) +
+      fieldHtml("Location", inputHtml("location", "text", cls.location)) +
+      fieldHtml("Capacity", inputHtml("capacity", "number", cls.capacity, ' min="1"')) +
+      fieldHtml("Price note", inputHtml("price_note", "text", cls.price_note,
+        ' placeholder="e.g. $85, pay at door"')) +
+      fieldHtml("Visibility",
+        '<select name="visibility">' + optionsHtml([
+          { value: "public", label: "Public (listed on classes page)" },
+          { value: "private", label: "Private (not listed)" },
+        ], cls.visibility || "public") + "</select>") +
+      (isAdmin
+        ? fieldHtml("Owner instructor",
+            '<select name="owner_instructor_id">' + optionsHtml(
+              instructors.map(function (i) { return { value: i.id, label: i.name }; }),
+              cls.owner_instructor_id, "Me (admin)") + "</select>",
+            "Joins and roster go to the owner. “Me” shows your name publicly.")
+        : "") +
+      '<div class="field full"><label>Description</label>' +
+        '<textarea name="description">' + esc(cls.description || "") + "</textarea></div>" +
+    "</div>" +
+    '<div class="btn-row"><button type="submit" class="btn">' +
+      (cls.id ? "Save class" : "Create class") + "</button>" +
+      (cls.id ? '<a class="btn ghost" href="#/classes">Cancel edit</a>' : "") +
+    "</div></form>";
+}
+
+function classFormBody(form) {
+  const data = collect(form, true);
+  const body = {};
+  ["title", "location", "price_note", "description", "visibility"].forEach(function (k) {
+    if (data[k] !== undefined && data[k] !== "") body[k] = data[k];
+  });
+  if (data.certificate_type_id) body.certificate_type_id = idValue(data.certificate_type_id);
+  if (data.capacity) body.capacity = Number(data.capacity);
+  if (data.owner_instructor_id) body.owner_instructor_id = idValue(data.owner_instructor_id);
+  if (data.starts_at) body.starts_at = new Date(data.starts_at).toISOString();
+  if (data.ends_at) body.ends_at = new Date(data.ends_at).toISOString();
+  return body;
+}
+
+async function viewClasses(params, query, seq) {
+  setLoading();
+  const isAdmin = state.user.role === "admin";
+  const requests = [api("/api/classes"), api("/api/certificate-types")];
+  if (isAdmin) requests.push(api("/api/admin/instructors?status=active"));
+  const results = await Promise.all(requests);
+  if (!stillCurrent(seq)) return;
+  const classes = results[0].items || [];
+  const types = results[1].items || [];
+  const instructors = isAdmin ? (results[2].items || []) : [];
+  const editId = query.get("edit") || "";
+  const editing = classes.find(function (c) { return String(c.id) === editId; }) || null;
+
+  const rows = classes.map(function (cl) {
+    const seats = cl.capacity
+      ? esc(cl.seats_taken == null ? "?" : cl.seats_taken) + " / " + esc(cl.capacity) +
+        (cl.seats_left != null ? " (" + esc(cl.seats_left) + " left)" : "")
+      : esc(cl.seats_taken == null ? "—" : cl.seats_taken);
+    const actions = [
+      '<a class="btn small" href="#/classes/' + esc(cl.id) + '">Roster</a>',
+      '<a class="btn small ghost" href="#/classes?edit=' + esc(cl.id) + '">Edit</a>',
+    ];
+    if (cl.status === "scheduled") {
+      actions.push('<button type="button" class="btn small secondary" data-class-status="completed" data-class-id="' + esc(cl.id) + '">Complete</button>');
+      actions.push('<button type="button" class="btn small danger-ghost" data-class-status="cancelled" data-class-id="' + esc(cl.id) + '">Cancel</button>');
+    } else {
+      actions.push('<button type="button" class="btn small ghost" data-class-status="scheduled" data-class-id="' + esc(cl.id) + '">Reopen</button>');
+    }
+    return "<tr><td><strong>" + esc(cl.title) + "</strong>" +
+        (cl.type_name ? '<br><span class="muted small">' + esc(cl.type_name) + "</span>" : "") + "</td>" +
+      "<td>" + esc(fmtDateTime(cl.starts_at)) +
+        (cl.location ? '<br><span class="muted small">' + esc(cl.location) + "</span>" : "") + "</td>" +
+      "<td>" + esc(cl.owner_name || cl.creator_name || "—") + "</td>" +
+      "<td>" + seats + "</td>" +
+      "<td>" + statusBadge(cl.status) + " " +
+        (cl.visibility === "public"
+          ? '<span class="badge navy">Public</span>'
+          : '<span class="badge gray">Private</span>') + "</td>" +
+      '<td><div class="btn-row">' + actions.join("") + "</div></td></tr>";
+  }).join("");
+
+  setView(pageHead(isAdmin ? "Classes (all)" : "My classes",
+      '<a class="btn secondary" href="classes.html">Public classes page</a>') +
+    '<section class="card"><h2>' + (editing ? "Edit class" : "Create a class") + "</h2>" +
+      classFormHtml(editing, types, instructors, isAdmin) + "</section>" +
+    '<section class="card">' +
+      (classes.length
+        ? '<div class="table-wrap"><table><thead><tr><th>Class</th><th>When / where</th>' +
+          "<th>Owner</th><th>Seats</th><th>Status</th><th>Actions</th></tr></thead><tbody>" +
+          rows + "</tbody></table></div>"
+        : '<p class="muted">No classes yet. Create your first one above.</p>') +
+    "</section>");
+
+  bindForm(document.getElementById("class-form"), async function (form) {
+    const body = classFormBody(form);
+    if (editing) {
+      await api("/api/classes/" + encodeURIComponent(editing.id),
+        { method: "PATCH", body: body });
+      flash("Class saved.");
+      location.hash = "#/classes";
+    } else {
+      await api("/api/classes", { method: "POST", body: body });
+      flash("Class created.");
+    }
+    route();
+  });
+  document.getElementById("view").querySelectorAll("[data-class-status]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      const status = btn.dataset.classStatus;
+      if (status === "cancelled" &&
+          !confirmAction("Cancel this class? It will disappear from the public page.")) return;
+      actAndRefresh(async function () {
+        await api("/api/classes/" + encodeURIComponent(btn.dataset.classId),
+          { method: "PATCH", body: { status: status } });
+      }, "Class marked " + status + ".");
+    });
+  });
+}
+
+async function viewClassDetail(params, query, seq) {
+  setLoading();
+  const id = params[0];
+  const isAdmin = state.user.role === "admin";
+  const requests = [
+    api("/api/classes"),
+    api("/api/classes/" + encodeURIComponent(id) + "/enrollments"),
+  ];
+  if (isAdmin) requests.push(api("/api/certificate-types"));
+  else requests.push(api("/api/my/qualifications"));
+  const results = await Promise.all(requests);
+  if (!stillCurrent(seq)) return;
+  const cls = (results[0].items || []).find(function (c) {
+    return String(c.id) === String(id);
+  }) || {};
+  const enrollments = results[1].items || [];
+
+  let typeOptions;
+  if (isAdmin) {
+    typeOptions = (results[2].items || []).map(function (t) {
+      return { value: t.id, label: t.name };
+    });
+  } else {
+    const seen = {};
+    typeOptions = [];
+    (results[2].items || []).forEach(function (q) {
+      const days = daysUntil(q.expiry_date);
+      if (q.status === "approved" && (days === null || days >= 0) &&
+          !seen[q.certificate_type_id]) {
+        seen[q.certificate_type_id] = true;
+        typeOptions.push({ value: q.certificate_type_id, label: q.type_name });
+      }
+    });
+  }
+
+  const rows = enrollments.map(function (e) {
+    return "<tr><td><strong>" + esc(e.name) + "</strong>" +
+        (e.note ? '<br><span class="muted small">' + esc(e.note) + "</span>" : "") + "</td>" +
+      "<td>" + esc(e.email || "—") + "</td>" +
+      "<td>" + esc(e.phone || "—") + "</td>" +
+      "<td>" + statusBadge(e.status) + "</td>" +
+      "<td>" + esc(fmtDateTime(e.created_at)) + "</td>" +
+      "<td>" + (e.student_id
+        ? '<a href="#/students/' + esc(e.student_id) + '">Student record</a>'
+        : '<span class="muted small">No record yet</span>') + "</td></tr>";
+  }).join("");
+
+  setView(pageHead(cls.title || "Class roster",
+      '<a class="btn ghost" href="#/classes">&larr; Classes</a>') +
+    '<section class="card"><dl class="kv">' +
+      "<dt>When</dt><dd>" + esc(fmtDateTime(cls.starts_at)) +
+        (cls.ends_at ? " – " + esc(fmtDateTime(cls.ends_at)) : "") + "</dd>" +
+      (cls.location ? "<dt>Location</dt><dd>" + esc(cls.location) + "</dd>" : "") +
+      (cls.type_name ? "<dt>Type</dt><dd>" + esc(cls.type_name) + "</dd>" : "") +
+      "<dt>Owner</dt><dd>" + esc(cls.owner_name || cls.creator_name || "—") + "</dd>" +
+      "<dt>Seats</dt><dd>" + esc(cls.seats_taken == null ? enrollments.length : cls.seats_taken) +
+        (cls.capacity ? " / " + esc(cls.capacity) : "") +
+        (cls.seats_left != null ? " (" + esc(cls.seats_left) + " left)" : "") + "</dd>" +
+      "<dt>Status</dt><dd>" + statusBadge(cls.status) + " " +
+        esc(cls.visibility || "") + "</dd>" +
+    "</dl></section>" +
+    '<div class="grid cols-2">' +
+    '<section class="card"><h2>Add student manually</h2>' +
+      '<form id="add-enrollment-form" novalidate><div class="alert" role="alert"></div>' +
+      fieldHtml("Full name *", inputHtml("name", "text", "", " required")) +
+      fieldHtml("Email", inputHtml("email", "email")) +
+      fieldHtml("Phone", inputHtml("phone", "tel")) +
+      '<button type="submit" class="btn">Add to roster</button></form></section>' +
+    '<section class="card"><h2>Issue certificates from roster</h2>' +
+      '<p class="muted small">Issues to every confirmed enrollment with a student ' +
+      "record." + (isAdmin ? " No tokens are used for admin issuing." :
+        " Token rules apply per certificate.") + "</p>" +
+      '<form id="issue-roster-form" novalidate><div class="alert" role="alert"></div>' +
+      fieldHtml("Certificate type *",
+        '<select name="certificate_type_id" required>' +
+          optionsHtml(typeOptions, cls.certificate_type_id, "Choose type…") + "</select>") +
+      fieldHtml("Issue date", inputHtml("issue_date", "date", todayISO())) +
+      '<button type="submit" class="btn">Issue to confirmed roster</button></form>' +
+      '<div id="issue-roster-result" style="margin-top:1rem"></div></section>' +
+    "</div>" +
+    '<section class="card"><h2>Roster (' + esc(enrollments.length) + ")</h2>" +
+      (enrollments.length
+        ? '<div class="table-wrap"><table><thead><tr><th>Name</th><th>Email</th><th>Phone</th>' +
+          "<th>Status</th><th>Joined</th><th></th></tr></thead><tbody>" + rows + "</tbody></table></div>"
+        : '<p class="muted">Nobody has joined yet.</p>') +
+    "</section>");
+
+  bindForm(document.getElementById("add-enrollment-form"), async function (form) {
+    await api("/api/classes/" + encodeURIComponent(id) + "/enrollments",
+      { method: "POST", body: collect(form) });
+    flash("Student added to the roster.");
+    route();
+  });
+  bindForm(document.getElementById("issue-roster-form"), async function (form) {
+    const data = collect(form);
+    const res = await api("/api/classes/" + encodeURIComponent(id) + "/issue-certificates", {
+      method: "POST",
+      body: {
+        certificate_type_id: idValue(data.certificate_type_id),
+        issue_date: data.issue_date || undefined,
+      },
+    });
+    const issued = res.issued || [];
+    const skipped = res.skipped || [];
+    const resultBox = document.getElementById("issue-roster-result");
+    resultBox.innerHTML =
+      '<div class="alert ' + (skipped.length ? "info" : "success") + '">' +
+      esc(issued.length) + " certificate(s) issued" +
+      (skipped.length ? ", " + esc(skipped.length) + " skipped." : ".") + "</div>" +
+      (skipped.length
+        ? "<ul>" + skipped.map(function (s) {
+            return "<li>Enrollment " + esc(s.enrollment_id) + ": " + esc(s.reason) + "</li>";
+          }).join("") + "</ul>"
+        : "") +
+      '<p><a href="#/certificates">View certificates</a></p>';
+  });
+}
+
+/* ---------------------------------- Jobs --------------------------------- */
+
+async function viewJobs(params, query, seq) {
+  setLoading();
+  const isAdmin = state.user.role === "admin";
+  const requests = [api("/api/jobs")];
+  if (isAdmin) requests.push(api("/api/certificate-types?all=1"));
+  const results = await Promise.all(requests);
+  if (!stillCurrent(seq)) return;
+  const jobs = results[0].items || [];
+  const types = isAdmin ? (results[1].items || []) : [];
+  const editId = query.get("edit") || "";
+  const editing = jobs.find(function (j) { return String(j.id) === editId; }) || null;
+
+  const jobCards = jobs.map(function (job) {
+    const mine = String(job.assigned_instructor_id || "") === String(state.user.id);
+    const actions = [];
+    if (!isAdmin && job.status === "open" && !mine) {
+      actions.push('<button type="button" class="btn small" data-job-apply="' + esc(job.id) + '">Apply</button>');
+    }
+    if (isAdmin) {
+      actions.push('<button type="button" class="btn small secondary" data-job-applications="' + esc(job.id) + '">Applications</button>');
+      actions.push('<a class="btn small ghost" href="#/jobs?edit=' + esc(job.id) + '">Edit</a>');
+      if (job.status !== "closed") {
+        actions.push('<button type="button" class="btn small danger-ghost" data-job-status="closed" data-job-id="' + esc(job.id) + '">Close</button>');
+      } else {
+        actions.push('<button type="button" class="btn small ghost" data-job-status="open" data-job-id="' + esc(job.id) + '">Reopen</button>');
+      }
+    }
+    return '<article class="card"><div class="page-head" style="margin-bottom:.4rem">' +
+      "<h2>" + esc(job.title) + "</h2>" +
+      "<span>" + statusBadge(job.status) +
+        (mine ? ' <span class="badge green">Assigned to you</span>' : "") + "</span></div>" +
+      '<p class="muted">' +
+        (job.type_name ? esc(job.type_name) + " · " : "") +
+        esc(fmtDateTime(job.starts_at)) +
+        (job.location ? "<br>Location: " + esc(job.location) : "") +
+        (job.pay_note ? "<br>" + esc(job.pay_note) : "") +
+        (job.assigned_name ? "<br>Assigned to: <strong>" + esc(job.assigned_name) + "</strong>" : "") +
+      "</p>" +
+      (job.description ? "<p>" + esc(job.description) + "</p>" : "") +
+      '<div class="btn-row">' + actions.join("") + "</div>" +
+      '<div data-job-applications-slot="' + esc(job.id) + '"></div></article>';
+  }).join("");
+
+  const adminForm = isAdmin
+    ? '<section class="card"><h2>' + (editing ? "Edit job" : "Post a job") + "</h2>" +
+      '<form id="job-form" novalidate><div class="alert" role="alert"></div>' +
+      '<div class="form-grid">' +
+        fieldHtml("Title *", inputHtml("title", "text", editing ? editing.title : "", " required")) +
+        fieldHtml("Certificate type required",
+          '<select name="certificate_type_id">' + optionsHtml(
+            types.map(function (t) { return { value: t.id, label: t.name }; }),
+            editing ? editing.certificate_type_id : "", "Any instructor") + "</select>",
+          "Applicants must hold an approved qualification for this type.") +
+        fieldHtml("Starts", inputHtml("starts_at", "datetime-local",
+          toLocalInputValue(editing ? editing.starts_at : ""))) +
+        fieldHtml("Location", inputHtml("location", "text", editing ? editing.location : "")) +
+        fieldHtml("Pay note", inputHtml("pay_note", "text", editing ? editing.pay_note : "",
+          ' placeholder="e.g. $150 flat"')) +
+        '<div class="field full"><label>Description</label><textarea name="description">' +
+          esc(editing ? editing.description || "" : "") + "</textarea></div>" +
+      "</div>" +
+      '<div class="btn-row"><button type="submit" class="btn">' +
+        (editing ? "Save job" : "Post job") + "</button>" +
+        (editing ? '<a class="btn ghost" href="#/jobs">Cancel edit</a>' : "") +
+      "</div></form></section>"
+    : "";
+
+  setView(pageHead(isAdmin ? "Jobs" : "Open jobs") + adminForm +
+    (jobs.length ? jobCards
+      : emptyHtml("No jobs", isAdmin ? "Post the first job above."
+          : "No open jobs right now. Check back soon.")));
+
+  if (isAdmin) {
+    bindForm(document.getElementById("job-form"), async function (form) {
+      const data = collect(form, true);
+      const body = {};
+      ["title", "location", "pay_note", "description"].forEach(function (k) {
+        if (data[k]) body[k] = data[k];
+      });
+      if (data.certificate_type_id) body.certificate_type_id = idValue(data.certificate_type_id);
+      if (data.starts_at) body.starts_at = new Date(data.starts_at).toISOString();
+      if (editing) {
+        await api("/api/admin/jobs/" + encodeURIComponent(editing.id),
+          { method: "PATCH", body: body });
+        flash("Job saved.");
+        location.hash = "#/jobs";
+      } else {
+        await api("/api/admin/jobs", { method: "POST", body: body });
+        flash("Job posted.");
+      }
+      route();
+    });
+  }
+
+  const view = document.getElementById("view");
+  view.querySelectorAll("[data-job-apply]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      const note = window.prompt("Note to the admin (optional):", "");
+      if (note === null) return;
+      actAndRefresh(async function () {
+        await api("/api/jobs/" + encodeURIComponent(btn.dataset.jobApply) + "/apply",
+          { method: "POST", body: note ? { note: note } : {} });
+      }, "Application sent.");
+    });
+  });
+  view.querySelectorAll("[data-job-status]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      actAndRefresh(async function () {
+        await api("/api/admin/jobs/" + encodeURIComponent(btn.dataset.jobId),
+          { method: "PATCH", body: { status: btn.dataset.jobStatus } });
+      }, "Job updated.");
+    });
+  });
+  view.querySelectorAll("[data-job-applications]").forEach(function (btn) {
+    btn.addEventListener("click", async function () {
+      const jobId = btn.dataset.jobApplications;
+      const slot = view.querySelector('[data-job-applications-slot="' + jobId + '"]');
+      slot.innerHTML = loadingHtml();
+      try {
+        const data = await api("/api/admin/jobs/" + encodeURIComponent(jobId) + "/applications");
+        const apps = Array.isArray(data) ? data : (data.items || data.applications || []);
+        slot.innerHTML = '<div style="margin-top:1rem"><h3>Applications</h3>' +
+          (apps.length
+            ? apps.map(function (a) {
+                return '<div class="list-item"><div class="main"><strong>' +
+                  esc(a.instructor_name) + "</strong>" +
+                  (a.phone ? ' <span class="muted small">' + esc(a.phone) + "</span>" : "") +
+                  (a.note ? "<p>" + esc(a.note) + "</p>" : "") +
+                  '<p class="muted small">' + esc(fmtDateTime(a.created_at)) + " " +
+                  statusBadge(a.status) + "</p></div>" +
+                  '<button type="button" class="btn small" data-job-assign="' + esc(jobId) +
+                  '" data-instructor-id="' + esc(a.instructor_id) + '">Assign</button></div>';
+              }).join("")
+            : '<p class="muted">No applications yet.</p>') +
+          '<p style="margin-top:.6rem"><button type="button" class="btn small ghost" ' +
+          'data-job-assign="' + esc(jobId) + '" data-instructor-id="' + esc(state.user.id) +
+          '">Assign to me</button></p></div>';
+        slot.querySelectorAll("[data-job-assign]").forEach(function (assignBtn) {
+          assignBtn.addEventListener("click", function () {
+            if (!confirmAction("Assign this job? The instructor will be emailed.")) return;
+            actAndRefresh(async function () {
+              await api("/api/admin/jobs/" +
+                encodeURIComponent(assignBtn.dataset.jobAssign) + "/assign",
+                { method: "POST",
+                  body: { instructor_id: idValue(assignBtn.dataset.instructorId) } });
+            }, "Job assigned.");
+          });
+        });
+      } catch (err) {
+        slot.innerHTML = '<div class="alert error" role="alert">' + esc(err.message) + "</div>";
+      }
+    });
+  });
+}
+
+/* ---------------------------------- Boot --------------------------------- */
+
+route();

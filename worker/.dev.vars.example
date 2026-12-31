@@ -1,0 +1,4 @@
+# Local development secrets for `wrangler dev`.
+# Copy to .dev.vars and replace the placeholder values. Never commit .dev.vars.
+SETUP_CODE=replace-with-a-long-random-setup-code
+RESEND_API_KEY=re_replace_with_resend_api_key_or_leave_blank

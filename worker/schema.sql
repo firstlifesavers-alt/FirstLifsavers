@@ -1,0 +1,260 @@
+-- First LifeSavers portal — Cloudflare D1 schema (SQLite dialect)
+-- Apply with: wrangler d1 execute <db-name> --file=schema.sql
+-- NOTE: The seeded certificate types and their validity periods below
+-- (CPR/AED 24 months, First Aid 24 months, BLS 24 months) are PLACEHOLDERS.
+-- Abe must confirm the real subjects and validity periods; they can be
+-- changed later from the admin portal (certificate types are editable).
+
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS users (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  email TEXT NOT NULL COLLATE NOCASE,
+  name TEXT NOT NULL,
+  phone TEXT,
+  password_hash TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('admin', 'instructor', 'student')),
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'active', 'suspended', 'rejected')),
+  certificate_mode TEXT NOT NULL DEFAULT 'tokens'
+    CHECK (certificate_mode IN ('free', 'tokens')),
+  token_balance INTEGER NOT NULL DEFAULT 0 CHECK (token_balance >= 0),
+  can_see_directory INTEGER NOT NULL DEFAULT 0 CHECK (can_see_directory IN (0, 1)),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users (email COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_users_role_status ON users (role, status);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  token_hash TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_token_hash ON sessions (token_hash);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions (user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions (expires_at);
+
+CREATE TABLE IF NOT EXISTS certificate_types (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  code TEXT NOT NULL COLLATE NOCASE,
+  validity_months INTEGER NOT NULL CHECK (validity_months > 0),
+  description TEXT,
+  active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_certificate_types_code
+  ON certificate_types (code COLLATE NOCASE);
+
+CREATE TABLE IF NOT EXISTS qualifications (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  instructor_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  certificate_type_id INTEGER NOT NULL REFERENCES certificate_types (id),
+  organization TEXT NOT NULL,
+  proof_key TEXT,
+  proof_filename TEXT,
+  proof_content_type TEXT,
+  proof_size INTEGER,
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'approved', 'rejected')),
+  expiry_date TEXT,
+  admin_note TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_qualifications_instructor
+  ON qualifications (instructor_id, status);
+CREATE INDEX IF NOT EXISTS idx_qualifications_status ON qualifications (status);
+CREATE INDEX IF NOT EXISTS idx_qualifications_type
+  ON qualifications (certificate_type_id);
+
+CREATE TABLE IF NOT EXISTS students (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  email TEXT NOT NULL COLLATE NOCASE,
+  phone TEXT,
+  created_by INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  instructor_id INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  user_id INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_students_email ON students (email COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_students_instructor ON students (instructor_id);
+CREATE INDEX IF NOT EXISTS idx_students_user ON students (user_id);
+CREATE INDEX IF NOT EXISTS idx_students_created_by ON students (created_by);
+
+CREATE TABLE IF NOT EXISTS student_notes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  student_id INTEGER NOT NULL REFERENCES students (id) ON DELETE CASCADE,
+  author_id INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  body TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_student_notes_student ON student_notes (student_id);
+
+CREATE TABLE IF NOT EXISTS certificates (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  serial TEXT NOT NULL,
+  student_id INTEGER NOT NULL REFERENCES students (id),
+  certificate_type_id INTEGER NOT NULL REFERENCES certificate_types (id),
+  organization TEXT,
+  instructor_id INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  issue_date TEXT NOT NULL,
+  expiry_date TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+  renewed_from_id INTEGER REFERENCES certificates (id) ON DELETE SET NULL,
+  token_charged INTEGER NOT NULL DEFAULT 0 CHECK (token_charged IN (0, 1)),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_certificates_serial ON certificates (serial);
+CREATE INDEX IF NOT EXISTS idx_certificates_student ON certificates (student_id);
+CREATE INDEX IF NOT EXISTS idx_certificates_instructor ON certificates (instructor_id);
+CREATE INDEX IF NOT EXISTS idx_certificates_expiry ON certificates (expiry_date);
+CREATE INDEX IF NOT EXISTS idx_certificates_status ON certificates (status);
+
+CREATE TABLE IF NOT EXISTS token_ledger (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  instructor_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  delta INTEGER NOT NULL,
+  reason TEXT NOT NULL,
+  certificate_id INTEGER REFERENCES certificates (id) ON DELETE SET NULL,
+  note TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_token_ledger_instructor
+  ON token_ledger (instructor_id, created_at);
+
+CREATE TABLE IF NOT EXISTS token_requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  instructor_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  amount INTEGER NOT NULL CHECK (amount > 0),
+  note TEXT,
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'approved', 'rejected')),
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_token_requests_instructor
+  ON token_requests (instructor_id);
+CREATE INDEX IF NOT EXISTS idx_token_requests_status ON token_requests (status);
+
+CREATE TABLE IF NOT EXISTS classes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL,
+  certificate_type_id INTEGER REFERENCES certificate_types (id) ON DELETE SET NULL,
+  starts_at TEXT NOT NULL,
+  ends_at TEXT,
+  location TEXT,
+  capacity INTEGER CHECK (capacity IS NULL OR capacity > 0),
+  price_note TEXT,
+  description TEXT,
+  visibility TEXT NOT NULL DEFAULT 'public'
+    CHECK (visibility IN ('public', 'private')),
+  created_by INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  owner_instructor_id INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  status TEXT NOT NULL DEFAULT 'scheduled'
+    CHECK (status IN ('scheduled', 'cancelled', 'completed')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_classes_visibility_status_start
+  ON classes (visibility, status, starts_at);
+CREATE INDEX IF NOT EXISTS idx_classes_owner ON classes (owner_instructor_id);
+CREATE INDEX IF NOT EXISTS idx_classes_created_by ON classes (created_by);
+
+CREATE TABLE IF NOT EXISTS enrollments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  class_id INTEGER NOT NULL REFERENCES classes (id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  email TEXT NOT NULL COLLATE NOCASE,
+  phone TEXT,
+  note TEXT,
+  status TEXT NOT NULL DEFAULT 'confirmed'
+    CHECK (status IN ('confirmed', 'waitlisted', 'cancelled')),
+  student_id INTEGER REFERENCES students (id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_enrollments_class ON enrollments (class_id, status);
+CREATE INDEX IF NOT EXISTS idx_enrollments_email ON enrollments (email COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_enrollments_student ON enrollments (student_id);
+
+CREATE TABLE IF NOT EXISTS jobs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  title TEXT NOT NULL,
+  certificate_type_id INTEGER REFERENCES certificate_types (id) ON DELETE SET NULL,
+  starts_at TEXT,
+  location TEXT,
+  pay_note TEXT,
+  description TEXT,
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'filled', 'closed')),
+  assigned_instructor_id INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  created_by INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs (status, starts_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_assigned ON jobs (assigned_instructor_id);
+
+CREATE TABLE IF NOT EXISTS job_applications (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  job_id INTEGER NOT NULL REFERENCES jobs (id) ON DELETE CASCADE,
+  instructor_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  note TEXT,
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'assigned', 'rejected')),
+  created_at TEXT NOT NULL,
+  UNIQUE (job_id, instructor_id)
+);
+CREATE INDEX IF NOT EXISTS idx_job_applications_job ON job_applications (job_id);
+CREATE INDEX IF NOT EXISTS idx_job_applications_instructor
+  ON job_applications (instructor_id);
+
+CREATE TABLE IF NOT EXISTS email_outbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  to_email TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  body TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'queued'
+    CHECK (status IN ('queued', 'sent', 'failed')),
+  provider TEXT,
+  error TEXT,
+  created_at TEXT NOT NULL,
+  sent_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_email_outbox_status ON email_outbox (status, created_at);
+
+CREATE TABLE IF NOT EXISTS claim_tokens (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  email TEXT NOT NULL COLLATE NOCASE,
+  student_id INTEGER REFERENCES students (id) ON DELETE SET NULL,
+  token_hash TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  used_at TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_claim_tokens_hash ON claim_tokens (token_hash);
+CREATE INDEX IF NOT EXISTS idx_claim_tokens_email ON claim_tokens (email COLLATE NOCASE);
+
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+-- Placeholder seed data (see note at top): Abe to confirm subjects/validity.
+INSERT OR IGNORE INTO certificate_types
+  (name, code, validity_months, description, active, created_at, updated_at)
+VALUES
+  ('CPR/AED', 'CPR-AED', 24, 'CPR and AED certification (placeholder validity — to confirm).', 1,
+   '1970-01-01T00:00:00.000Z', '1970-01-01T00:00:00.000Z'),
+  ('First Aid', 'FIRST-AID', 24, 'First Aid certification (placeholder validity — to confirm).', 1,
+   '1970-01-01T00:00:00.000Z', '1970-01-01T00:00:00.000Z'),
+  ('BLS', 'BLS', 24, 'Basic Life Support certification (placeholder validity — to confirm).', 1,
+   '1970-01-01T00:00:00.000Z', '1970-01-01T00:00:00.000Z');
+
+INSERT OR IGNORE INTO settings (key, value)
+VALUES ('instructors_can_see_directory', '0');

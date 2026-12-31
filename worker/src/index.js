@@ -1,0 +1,2199 @@
+// First LifeSavers portal — Cloudflare Worker backend.
+// Plain JavaScript, no dependencies. Implements API-CONTRACT.md exactly.
+// Bindings: DB (D1), PROOFS (R2). Vars: ALLOWED_ORIGINS, EMAIL_FROM,
+// ADMIN_EMAIL, PORTAL_URL. Secrets: SETUP_CODE, RESEND_API_KEY.
+
+const PBKDF2_ITERATIONS = 100000; // Cloudflare WebCrypto caps PBKDF2 at 100k.
+const SESSION_DAYS = 30;
+const CLAIM_TOKEN_DAYS = 7;
+const MAX_PROOF_BYTES = 8 * 1024 * 1024;
+const PROOF_TYPES = {
+  pdf: 'application/pdf',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+};
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+// ---------------------------------------------------------------- utilities
+
+function nowIso() {
+  return new Date().toISOString();
+}
+function todayStr() {
+  return new Date().toISOString().slice(0, 10);
+}
+function isValidDateStr(s) {
+  if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const d = new Date(s + 'T00:00:00Z');
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
+}
+function addMonths(dateStr, months) {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const total = (y * 12 + (m - 1)) + months;
+  const ny = Math.floor(total / 12);
+  const nm = (total % 12) + 1;
+  const lastDay = new Date(Date.UTC(ny, nm, 0)).getUTCDate();
+  const nd = Math.min(d, lastDay);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${ny}-${pad(nm)}-${pad(nd)}`;
+}
+function addDaysIso(days) {
+  return new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
+}
+function str(v) {
+  if (v === undefined || v === null) return null;
+  const s = String(v).trim();
+  return s === '' ? null : s;
+}
+function intOrNull(v) {
+  if (v === undefined || v === null || v === '') return null;
+  const n = Number(v);
+  return Number.isInteger(n) ? n : NaN;
+}
+function boolVal(v) {
+  return v === true || v === 1 || v === '1' || v === 'true';
+}
+
+class ApiError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+function fail(status, message) {
+  throw new ApiError(status, message);
+}
+
+// ------------------------------------------------------------------- crypto
+
+const enc = new TextEncoder();
+function bytesToB64url(bytes) {
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function b64urlToBytes(s) {
+  const b64 = s.replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+function randomToken(bytes = 32) {
+  return bytesToB64url(crypto.getRandomValues(new Uint8Array(bytes)));
+}
+async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest('SHA-256', enc.encode(text));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+function constantTimeEqual(a, b) {
+  const ba = typeof a === 'string' ? enc.encode(a) : a;
+  const bb = typeof b === 'string' ? enc.encode(b) : b;
+  let diff = ba.length ^ bb.length;
+  const len = Math.max(ba.length, bb.length);
+  for (let i = 0; i < len; i++) {
+    diff |= (ba[i % ba.length] || 0) ^ (bb[i % bb.length] || 0);
+  }
+  return diff === 0;
+}
+async function hashPassword(password) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', hash: 'SHA-256', salt, iterations: PBKDF2_ITERATIONS }, key, 256);
+  return `pbkdf2-sha256$${PBKDF2_ITERATIONS}$${bytesToB64url(salt)}$${bytesToB64url(new Uint8Array(bits))}`;
+}
+async function verifyPassword(password, stored) {
+  try {
+    const [scheme, iterStr, saltB64, hashB64] = String(stored).split('$');
+    if (scheme !== 'pbkdf2-sha256') return false;
+    const iterations = parseInt(iterStr, 10);
+    if (!iterations || iterations < 1) return false;
+    const key = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits']);
+    const bits = await crypto.subtle.deriveBits(
+      { name: 'PBKDF2', hash: 'SHA-256', salt: b64urlToBytes(saltB64), iterations }, key, 256);
+    return constantTimeEqual(new Uint8Array(bits), b64urlToBytes(hashB64));
+  } catch {
+    return false;
+  }
+}
+function tempPassword() {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return [...bytes].map((b) => alphabet[b % alphabet.length]).join('');
+}
+function makeSerial(issueDate) {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = crypto.getRandomValues(new Uint8Array(6));
+  const suffix = [...bytes].map((b) => alphabet[b % alphabet.length]).join('');
+  return `FLS-${issueDate.slice(0, 4)}-${suffix}`;
+}
+
+// ----------------------------------------------------------------------- db
+
+async function one(env, sql, ...params) {
+  return env.DB.prepare(sql).bind(...params).first();
+}
+async function all(env, sql, ...params) {
+  const res = await env.DB.prepare(sql).bind(...params).all();
+  return res.results || [];
+}
+async function run(env, sql, ...params) {
+  return env.DB.prepare(sql).bind(...params).run();
+}
+function changesOf(res) {
+  return (res && res.meta && res.meta.changes) || 0;
+}
+function lastIdOf(res) {
+  return res && res.meta ? res.meta.last_row_id : null;
+}
+
+// -------------------------------------------------------------------- shapes
+
+function publicUser(u) {
+  if (!u) return null;
+  return {
+    id: u.id,
+    email: u.email,
+    name: u.name,
+    phone: u.phone,
+    role: u.role,
+    status: u.status,
+    certificate_mode: u.certificate_mode,
+    token_balance: u.token_balance,
+    can_see_directory: !!u.can_see_directory,
+    created_at: u.created_at,
+  };
+}
+function typeShape(t) {
+  return {
+    id: t.id, name: t.name, code: t.code,
+    validity_months: t.validity_months, description: t.description,
+    active: !!t.active,
+  };
+}
+function qualShape(q) {
+  return {
+    id: q.id, instructor_id: q.instructor_id, instructor_name: q.instructor_name,
+    certificate_type_id: q.certificate_type_id, type_name: q.type_name,
+    organization: q.organization, proof_filename: q.proof_filename,
+    has_proof: !!q.proof_key, status: q.status, expiry_date: q.expiry_date,
+    admin_note: q.admin_note, created_at: q.created_at,
+  };
+}
+function studentShape(s) {
+  return {
+    id: s.id, name: s.name, email: s.email, phone: s.phone,
+    created_by: s.created_by, instructor_id: s.instructor_id,
+    instructor_name: s.instructor_name || null, created_at: s.created_at,
+  };
+}
+function certStatus(c) {
+  if (c.status === 'revoked') return 'revoked';
+  return c.expiry_date < todayStr() ? 'expired' : 'active';
+}
+function certShape(c) {
+  return {
+    id: c.id, serial: c.serial, student_id: c.student_id,
+    student_name: c.student_name, student_email: c.student_email,
+    certificate_type_id: c.certificate_type_id, type_name: c.type_name,
+    organization: c.organization, instructor_id: c.instructor_id,
+    instructor_name: c.instructor_name, issue_date: c.issue_date,
+    expiry_date: c.expiry_date, status: certStatus(c),
+    renewed_from_id: c.renewed_from_id, created_at: c.created_at,
+  };
+}
+function classShape(c) {
+  const taken = c.seats_taken || 0;
+  return {
+    id: c.id, title: c.title, certificate_type_id: c.certificate_type_id,
+    type_name: c.type_name || null, starts_at: c.starts_at, ends_at: c.ends_at,
+    location: c.location, capacity: c.capacity, price_note: c.price_note,
+    description: c.description, visibility: c.visibility,
+    created_by: c.created_by, creator_name: c.creator_name,
+    creator_role: c.creator_role, owner_instructor_id: c.owner_instructor_id,
+    owner_name: c.owner_name || c.creator_name || 'First LifeSavers',
+    seats_taken: taken,
+    seats_left: c.capacity === null || c.capacity === undefined
+      ? null : Math.max(c.capacity - taken, 0),
+    status: c.status,
+  };
+}
+function enrollmentShape(e) {
+  return {
+    id: e.id, class_id: e.class_id, name: e.name, email: e.email,
+    phone: e.phone, note: e.note, status: e.status,
+    student_id: e.student_id, created_at: e.created_at,
+  };
+}
+function jobShape(j) {
+  return {
+    id: j.id, title: j.title, certificate_type_id: j.certificate_type_id,
+    type_name: j.type_name || null, starts_at: j.starts_at,
+    location: j.location, pay_note: j.pay_note, description: j.description,
+    status: j.status, assigned_instructor_id: j.assigned_instructor_id,
+    assigned_name: j.assigned_name || null, created_at: j.created_at,
+  };
+}
+
+// --------------------------------------------------------------------- email
+
+async function attemptSend(env, emailRow) {
+  // Returns 'sent' | 'failed' | 'skipped'. Never throws.
+  if (!env.RESEND_API_KEY || !env.EMAIL_FROM) return 'skipped';
+  try {
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${env.RESEND_API_KEY}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: env.EMAIL_FROM,
+        to: [emailRow.to_email],
+        subject: emailRow.subject,
+        text: emailRow.body,
+      }),
+    });
+    if (res.ok) {
+      await run(env,
+        "UPDATE email_outbox SET status='sent', provider='resend', error=NULL, sent_at=? WHERE id=?",
+        nowIso(), emailRow.id);
+      return 'sent';
+    }
+    let detail = '';
+    try { detail = (await res.text()).slice(0, 500); } catch { /* ignore */ }
+    await run(env,
+      "UPDATE email_outbox SET status='failed', provider='resend', error=? WHERE id=?",
+      `Resend HTTP ${res.status}: ${detail}`, emailRow.id);
+    return 'failed';
+  } catch (err) {
+    try {
+      await run(env,
+        "UPDATE email_outbox SET status='failed', provider='resend', error=? WHERE id=?",
+        String(err && err.message ? err.message : err).slice(0, 500), emailRow.id);
+    } catch { /* ignore */ }
+    return 'failed';
+  }
+}
+
+async function queueEmail(env, toEmail, subject, body) {
+  // Queue in the outbox; best-effort immediate send when Resend is configured.
+  // Email problems must never fail the main request.
+  try {
+    if (!toEmail) return null;
+    const res = await run(env,
+      'INSERT INTO email_outbox (to_email, subject, body, status, created_at) VALUES (?, ?, ?, ?, ?)',
+      toEmail, subject, body, 'queued', nowIso());
+    const id = lastIdOf(res);
+    if (env.RESEND_API_KEY && env.EMAIL_FROM) {
+      await attemptSend(env, { id, to_email: toEmail, subject, body });
+    }
+    return id;
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------- validation
+
+function requireFields(body, fields) {
+  for (const f of fields) {
+    if (body[f] === undefined || body[f] === null || String(body[f]).trim() === '') {
+      fail(400, `${f} is required`);
+    }
+  }
+}
+function validEmail(email) {
+  if (!email || !EMAIL_RE.test(email)) fail(400, 'A valid email is required');
+  return email.toLowerCase();
+}
+function validPassword(password) {
+  if (!password || String(password).length < 8) {
+    fail(400, 'Password must be at least 8 characters');
+  }
+  return String(password);
+}
+function validDateField(value, field) {
+  if (value === undefined || value === null || value === '') return null;
+  if (!isValidDateStr(value)) fail(400, `${field} must be a valid YYYY-MM-DD date`);
+  return value;
+}
+function validDateTimeField(value, field) {
+  if (value === undefined || value === null || value === '') return null;
+  const s = String(value);
+  if (isValidDateStr(s)) return s;
+  if (Number.isNaN(Date.parse(s))) fail(400, `${field} must be a valid date/time`);
+  return s;
+}
+
+// ---------------------------------------------------------------------- auth
+
+async function createSession(env, userId) {
+  const token = randomToken(32);
+  const tokenHash = await sha256Hex(token);
+  await run(env,
+    'INSERT INTO sessions (user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?)',
+    userId, tokenHash, addDaysIso(SESSION_DAYS), nowIso());
+  return token;
+}
+
+async function authenticate(env, request) {
+  const header = request.headers.get('Authorization') || '';
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  if (!match) fail(401, 'Authentication required');
+  const tokenHash = await sha256Hex(match[1].trim());
+  const row = await one(env,
+    `SELECT s.id AS session_id, s.expires_at, u.*
+       FROM sessions s JOIN users u ON u.id = s.user_id
+      WHERE s.token_hash = ?`, tokenHash);
+  if (!row) fail(401, 'Invalid or expired session');
+  if (row.expires_at <= nowIso()) {
+    await run(env, 'DELETE FROM sessions WHERE id = ?', row.session_id);
+    fail(401, 'Invalid or expired session');
+  }
+  // Status is re-checked on every request so suspension takes effect at once.
+  if (row.status === 'pending') fail(403, 'Your account is awaiting approval');
+  if (row.status === 'suspended') fail(403, 'Your account is suspended');
+  if (row.status === 'rejected') fail(403, 'Your account was not approved');
+  if (row.status !== 'active') fail(403, 'Your account is not active');
+  row._token_hash = tokenHash;
+  return row;
+}
+
+// The admin account is also instructor-capable (one login): admin passes
+// instructor-role checks everywhere. Admin-only routes stay admin-only.
+function isInstructor(user) {
+  return user.role === 'instructor' || user.role === 'admin';
+}
+function requireRole(user, ...roles) {
+  if (roles.includes(user.role)) return;
+  if (roles.includes('instructor') && user.role === 'admin') return;
+  fail(403, 'You do not have access to this');
+}
+
+async function getUserByEmail(env, email) {
+  return one(env, 'SELECT * FROM users WHERE email = ? COLLATE NOCASE', email);
+}
+async function getUserById(env, id) {
+  return one(env, 'SELECT * FROM users WHERE id = ?', id);
+}
+
+async function insertUser(env, { name, email, phone, password, role, status, certificateMode, canSeeDirectory }) {
+  const hash = await hashPassword(password);
+  const ts = nowIso();
+  try {
+    const res = await run(env,
+      `INSERT INTO users (email, name, phone, password_hash, role, status,
+                          certificate_mode, token_balance, can_see_directory,
+                          created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+      email, name, phone || null, hash, role, status,
+      certificateMode || 'tokens', canSeeDirectory ? 1 : 0, ts, ts);
+    return getUserById(env, lastIdOf(res));
+  } catch (err) {
+    if (String(err && err.message).includes('UNIQUE')) {
+      fail(409, 'An account with this email already exists');
+    }
+    throw err;
+  }
+}
+
+// ------------------------------------------------------------- domain queries
+
+const QUAL_SELECT = `
+  SELECT q.*, u.name AS instructor_name, t.name AS type_name
+    FROM qualifications q
+    JOIN users u ON u.id = q.instructor_id
+    JOIN certificate_types t ON t.id = q.certificate_type_id`;
+
+const STUDENT_SELECT = `
+  SELECT s.*, iu.name AS instructor_name
+    FROM students s
+    LEFT JOIN users iu ON iu.id = s.instructor_id`;
+
+const CERT_SELECT = `
+  SELECT c.*, s.name AS student_name, s.email AS student_email,
+         s.user_id AS student_user_id, s.instructor_id AS student_instructor_id,
+         t.name AS type_name, iu.name AS instructor_name
+    FROM certificates c
+    JOIN students s ON s.id = c.student_id
+    JOIN certificate_types t ON t.id = c.certificate_type_id
+    LEFT JOIN users iu ON iu.id = c.instructor_id`;
+
+const CLASS_SELECT = `
+  SELECT cl.*, t.name AS type_name, cu.name AS creator_name,
+         cu.role AS creator_role, ou.name AS owner_name,
+         (SELECT COUNT(*) FROM enrollments e
+           WHERE e.class_id = cl.id AND e.status = 'confirmed') AS seats_taken
+    FROM classes cl
+    LEFT JOIN certificate_types t ON t.id = cl.certificate_type_id
+    LEFT JOIN users cu ON cu.id = cl.created_by
+    LEFT JOIN users ou ON ou.id = cl.owner_instructor_id`;
+
+const JOB_SELECT = `
+  SELECT j.*, t.name AS type_name, au.name AS assigned_name
+    FROM jobs j
+    LEFT JOIN certificate_types t ON t.id = j.certificate_type_id
+    LEFT JOIN users au ON au.id = j.assigned_instructor_id`;
+
+async function getType(env, id) {
+  const t = await one(env, 'SELECT * FROM certificate_types WHERE id = ?', id);
+  if (!t) fail(400, 'Unknown certificate type');
+  return t;
+}
+
+// A student is visible to: admin (all), its owning/creating instructor.
+function studentVisibleTo(student, user) {
+  if (user.role === 'admin') return true;
+  if (user.role === 'instructor') {
+    return student.instructor_id === user.id || student.created_by === user.id;
+  }
+  return false;
+}
+async function getScopedStudent(env, user, id) {
+  const s = await one(env, `${STUDENT_SELECT} WHERE s.id = ?`, id);
+  if (!s || !studentVisibleTo(s, user)) fail(404, 'Student not found');
+  return s;
+}
+
+function certVisibleTo(cert, user) {
+  if (user.role === 'admin') return true;
+  if (user.role === 'instructor') return cert.instructor_id === user.id;
+  if (user.role === 'student') return cert.student_user_id === user.id;
+  return false;
+}
+async function getScopedCert(env, user, id) {
+  const c = await one(env, `${CERT_SELECT} WHERE c.id = ?`, id);
+  if (!c || !certVisibleTo(c, user)) fail(404, 'Certificate not found');
+  return c;
+}
+
+function classOwnedBy(cls, user) {
+  return user.role === 'admin'
+    || cls.owner_instructor_id === user.id
+    || cls.created_by === user.id;
+}
+async function getClass(env, id) {
+  return one(env, `${CLASS_SELECT} WHERE cl.id = ?`, id);
+}
+async function getOwnedClass(env, user, id) {
+  const cls = await getClass(env, id);
+  if (!cls || !classOwnedBy(cls, user)) fail(404, 'Class not found');
+  return cls;
+}
+
+async function approvedQualification(env, instructorId, typeId, issueDate) {
+  return one(env,
+    `SELECT * FROM qualifications
+      WHERE instructor_id = ? AND certificate_type_id = ? AND status = 'approved'
+        AND (expiry_date IS NULL OR (expiry_date >= ? AND expiry_date >= ?))
+      ORDER BY expiry_date DESC LIMIT 1`,
+    instructorId, typeId, todayStr(), issueDate);
+}
+
+async function linkStudentUser(env, student) {
+  // If a student account already exists for this email, link the record.
+  if (student.user_id) return student;
+  const u = await getUserByEmail(env, student.email);
+  if (u && u.role === 'student') {
+    await run(env, 'UPDATE students SET user_id = ?, updated_at = ? WHERE id = ?',
+      u.id, nowIso(), student.id);
+    student.user_id = u.id;
+  }
+  return student;
+}
+
+async function createStudentRecord(env, { name, email, phone, createdBy, instructorId }) {
+  const ts = nowIso();
+  const res = await run(env,
+    `INSERT INTO students (name, email, phone, created_by, instructor_id, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    name, email, phone || null, createdBy || null, instructorId || null, ts, ts);
+  const s = await one(env, `${STUDENT_SELECT} WHERE s.id = ?`, lastIdOf(res));
+  return linkStudentUser(env, s);
+}
+
+// Issue a certificate. `issuer` is the acting user (admin or instructor) and
+// is credited as the certificate's instructor. Admin: any type, no
+// qualification gating, no token deduction. Instructor: approved unexpired
+// qualification required; token mode deducts 1.
+// Throws ApiError (403 qualification, 402 tokens). Returns the cert row.
+async function issueCertificate(env, {
+  issuer, student, type, issueDate, organization, renewedFromId,
+}) {
+  let org = str(organization);
+  let tokenCharged = 0;
+
+  if (issuer.role === 'instructor') {
+    const qual = await approvedQualification(env, issuer.id, type.id, issueDate);
+    if (!qual) {
+      fail(403, `You do not hold an approved, unexpired qualification for ${type.name}`);
+    }
+    if (!org) org = qual.organization;
+    if (issuer.certificate_mode === 'tokens') {
+      const res = await run(env,
+        `UPDATE users SET token_balance = token_balance - 1, updated_at = ?
+          WHERE id = ? AND token_balance >= 1`, nowIso(), issuer.id);
+      if (changesOf(res) === 0) {
+        fail(402, 'Insufficient tokens. Request more tokens from the admin.');
+      }
+      tokenCharged = 1;
+      issuer.token_balance -= 1;
+    }
+  }
+
+  const expiryDate = addMonths(issueDate, type.validity_months);
+  const instructorId = issuer.id;
+  let certId = null;
+  for (let attempt = 0; attempt < 10 && certId === null; attempt++) {
+    try {
+      const ts = nowIso();
+      const res = await run(env,
+        `INSERT INTO certificates (serial, student_id, certificate_type_id, organization,
+                                   instructor_id, issue_date, expiry_date, status,
+                                   renewed_from_id, token_charged, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
+        makeSerial(issueDate), student.id, type.id, org, instructorId,
+        issueDate, expiryDate, renewedFromId || null, tokenCharged, ts, ts);
+      certId = lastIdOf(res);
+    } catch (err) {
+      if (!String(err && err.message).includes('UNIQUE')) {
+        // Roll the token back if the insert failed for a real reason.
+        if (tokenCharged) {
+          await run(env,
+            'UPDATE users SET token_balance = token_balance + 1 WHERE id = ?', issuer.id);
+        }
+        throw err;
+      }
+      // Serial collision: retry with a fresh serial.
+    }
+  }
+  if (certId === null) fail(500, 'Could not generate a unique certificate serial');
+
+  if (tokenCharged) {
+    await run(env,
+      `INSERT INTO token_ledger (instructor_id, delta, reason, certificate_id, created_at)
+       VALUES (?, -1, 'certificate_issued', ?, ?)`, issuer.id, certId, nowIso());
+  }
+
+  const cert = await one(env, `${CERT_SELECT} WHERE c.id = ?`, certId);
+  const portal = env.PORTAL_URL ? `\n\nView it in the portal: ${env.PORTAL_URL}` : '';
+  await queueEmail(env, cert.student_email,
+    `Your ${type.name} certificate from First LifeSavers`,
+    `Hello ${cert.student_name},\n\n` +
+    `Your ${type.name} certificate has been issued.\n` +
+    `Serial: ${cert.serial}\nIssue date: ${cert.issue_date}\nExpiry date: ${cert.expiry_date}` +
+    (org ? `\nOrganization: ${org}` : '') + portal +
+    `\n\nFirst LifeSavers`);
+  return cert;
+}
+
+// ------------------------------------------------------------------- handlers
+
+async function handleSetupFirstAdmin(env, body) {
+  const existingAdmin = await one(env,
+    "SELECT id FROM users WHERE role = 'admin' LIMIT 1");
+  if (existingAdmin) fail(409, 'An admin account already exists');
+  const provided = String(body.setup_code || '');
+  const expected = String(env.SETUP_CODE || '');
+  const [a, b] = await Promise.all([sha256Hex(provided), sha256Hex(expected)]);
+  if (!expected || !constantTimeEqual(a, b)) fail(403, 'Invalid setup code');
+  requireFields(body, ['name', 'email', 'password']);
+  const email = validEmail(str(body.email));
+  const password = validPassword(body.password);
+  if (await getUserByEmail(env, email)) {
+    fail(409, 'An account with this email already exists');
+  }
+  // One combined account: admin who is also an instructor (no qualification
+  // gating and no token deduction when the admin issues certificates).
+  const user = await insertUser(env, {
+    name: str(body.name), email, phone: str(body.phone), password,
+    role: 'admin', status: 'active', certificateMode: 'free', canSeeDirectory: true,
+  });
+  const token = await createSession(env, user.id);
+  return [201, { token, user: publicUser(user), item: publicUser(user) }];
+}
+
+async function handleSignupInstructor(env, body) {
+  requireFields(body, ['name', 'email', 'password']);
+  const email = validEmail(str(body.email));
+  const password = validPassword(body.password);
+  if (await getUserByEmail(env, email)) {
+    fail(409, 'An account with this email already exists');
+  }
+  await insertUser(env, {
+    name: str(body.name), email, phone: str(body.phone), password,
+    role: 'instructor', status: 'pending',
+  });
+  return [201, { message: 'Your instructor account request was received and is awaiting approval.' }];
+}
+
+async function handleLogin(env, body) {
+  requireFields(body, ['email', 'password']);
+  const email = String(body.email).trim().toLowerCase();
+  const user = await getUserByEmail(env, email);
+  if (!user || !(await verifyPassword(String(body.password), user.password_hash))) {
+    fail(401, 'Invalid email or password');
+  }
+  if (user.status === 'pending') fail(403, 'Your account is awaiting approval');
+  if (user.status === 'suspended') fail(403, 'Your account is suspended');
+  if (user.status === 'rejected') fail(403, 'Your account was not approved');
+  if (user.status !== 'active') fail(403, 'Your account is not active');
+  const token = await createSession(env, user.id);
+  return [200, { token, user: publicUser(user) }];
+}
+
+async function handleStudentClaimRequest(env, body) {
+  // Always 200: no account enumeration.
+  const message = 'If a student record exists for that email, a claim link has been sent.';
+  const email = str(body.email);
+  if (!email || !EMAIL_RE.test(email)) return [200, { message }];
+  try {
+    const student = await one(env,
+      'SELECT * FROM students WHERE email = ? COLLATE NOCASE ORDER BY id LIMIT 1',
+      email.toLowerCase());
+    const existingUser = await getUserByEmail(env, email.toLowerCase());
+    if (student && !existingUser) {
+      await run(env,
+        'UPDATE claim_tokens SET used_at = ? WHERE email = ? COLLATE NOCASE AND used_at IS NULL',
+        nowIso(), email.toLowerCase());
+      const raw = randomToken(32);
+      await run(env,
+        `INSERT INTO claim_tokens (email, student_id, token_hash, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+        email.toLowerCase(), student.id, await sha256Hex(raw),
+        addDaysIso(CLAIM_TOKEN_DAYS), nowIso());
+      const base = env.PORTAL_URL || '';
+      await queueEmail(env, email.toLowerCase(),
+        'Claim your First LifeSavers student account',
+        `Hello ${student.name},\n\n` +
+        `Use this link to set up your First LifeSavers student account and view your certificates:\n` +
+        `${base}/#/claim?token=${raw}\n\n` +
+        `The link expires in ${CLAIM_TOKEN_DAYS} days.\n\nFirst LifeSavers`);
+    }
+  } catch {
+    // Still return the generic message.
+  }
+  return [200, { message }];
+}
+
+async function handleStudentClaim(env, body) {
+  requireFields(body, ['token', 'password']);
+  const password = validPassword(body.password);
+  const tokenHash = await sha256Hex(String(body.token));
+  const claim = await one(env,
+    'SELECT * FROM claim_tokens WHERE token_hash = ?', tokenHash);
+  if (!claim || claim.used_at || claim.expires_at <= nowIso()) {
+    fail(400, 'This claim link is invalid or has expired');
+  }
+  const students = await all(env,
+    'SELECT * FROM students WHERE email = ? COLLATE NOCASE', claim.email);
+  if (students.length === 0) fail(400, 'This claim link is invalid or has expired');
+  let user = await getUserByEmail(env, claim.email);
+  if (user && user.role !== 'student') {
+    fail(409, 'An account with this email already exists');
+  }
+  if (!user) {
+    user = await insertUser(env, {
+      name: str(body.name) || students[0].name,
+      email: claim.email,
+      phone: students[0].phone,
+      password, role: 'student', status: 'active',
+    });
+  } else {
+    await run(env, 'UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?',
+      await hashPassword(password), nowIso(), user.id);
+    user = await getUserById(env, user.id);
+  }
+  await run(env,
+    'UPDATE students SET user_id = ?, updated_at = ? WHERE email = ? COLLATE NOCASE',
+    user.id, nowIso(), claim.email);
+  await run(env, 'UPDATE claim_tokens SET used_at = ? WHERE id = ?', nowIso(), claim.id);
+  const token = await createSession(env, user.id);
+  return [200, { token, user: publicUser(user) }];
+}
+
+// ---------------------------------------------------------- certificate types
+
+async function handleListTypes(env, user, url) {
+  const wantAll = url.searchParams.get('all') === '1' && user && user.role === 'admin';
+  const rows = wantAll
+    ? await all(env, 'SELECT * FROM certificate_types ORDER BY name')
+    : await all(env, 'SELECT * FROM certificate_types WHERE active = 1 ORDER BY name');
+  return [200, { items: rows.map(typeShape) }];
+}
+
+function validateTypeFields(body, partial) {
+  const out = {};
+  if (!partial || body.name !== undefined) {
+    if (!str(body.name)) fail(400, 'name is required');
+    out.name = str(body.name);
+  }
+  if (!partial || body.code !== undefined) {
+    if (!str(body.code)) fail(400, 'code is required');
+    out.code = str(body.code).toUpperCase();
+  }
+  if (!partial || body.validity_months !== undefined) {
+    const months = intOrNull(body.validity_months);
+    if (!months || months <= 0) fail(400, 'validity_months must be a positive number');
+    out.validity_months = months;
+  }
+  if (body.description !== undefined) out.description = str(body.description);
+  if (body.active !== undefined) out.active = boolVal(body.active) ? 1 : 0;
+  return out;
+}
+
+// ------------------------------------------------------------- qualifications
+
+async function handleSubmitQualification(env, user, request) {
+  requireRole(user, 'instructor');
+  const contentType = request.headers.get('Content-Type') || '';
+  if (!contentType.includes('multipart/form-data')) {
+    fail(400, 'A proof file is required (submit as multipart form data)');
+  }
+  let form;
+  try {
+    form = await request.formData();
+  } catch {
+    fail(400, 'Invalid form data');
+  }
+  const typeId = intOrNull(form.get('certificate_type_id'));
+  if (!typeId) fail(400, 'certificate_type_id is required');
+  const type = await getType(env, typeId);
+  const organization = str(form.get('organization'));
+  if (!organization) fail(400, 'organization is required');
+  const expiryDate = validDateField(str(form.get('expiry_date')), 'expiry_date');
+  const proof = form.get('proof');
+  if (!proof || typeof proof === 'string' || !proof.name) {
+    fail(400, 'A proof file is required');
+  }
+  if (proof.size === 0) fail(400, 'Proof file is empty');
+  if (proof.size > MAX_PROOF_BYTES) fail(400, 'Proof file must be 8MB or smaller');
+  const ext = (proof.name.split('.').pop() || '').toLowerCase();
+  const expectedMime = PROOF_TYPES[ext];
+  if (!expectedMime) fail(400, 'Proof must be a PDF, JPG, PNG, or WebP file');
+  if (proof.type && proof.type !== 'application/octet-stream' && proof.type !== expectedMime) {
+    fail(400, 'Proof must be a PDF, JPG, PNG, or WebP file');
+  }
+  if (!env.PROOFS) fail(500, 'Proof storage is not configured');
+
+  const ts = nowIso();
+  const safeName = proof.name.replace(/[^A-Za-z0-9._-]/g, '_').slice(-100);
+  const res = await run(env,
+    `INSERT INTO qualifications (instructor_id, certificate_type_id, organization,
+                                 proof_filename, proof_content_type, proof_size,
+                                 status, expiry_date, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+    user.id, type.id, organization, safeName, expectedMime, proof.size,
+    expiryDate, ts, ts);
+  const qualId = lastIdOf(res);
+  const key = `qualifications/${qualId}/${safeName}`;
+  try {
+    await env.PROOFS.put(key, await proof.arrayBuffer(), {
+      httpMetadata: { contentType: expectedMime },
+    });
+  } catch (err) {
+    await run(env, 'DELETE FROM qualifications WHERE id = ?', qualId);
+    throw err;
+  }
+  await run(env, 'UPDATE qualifications SET proof_key = ? WHERE id = ?', key, qualId);
+  const row = await one(env, `${QUAL_SELECT} WHERE q.id = ?`, qualId);
+  return [201, { item: qualShape(row) }];
+}
+
+async function handleAdminCreateQualification(env, body) {
+  requireFields(body, ['instructor_id', 'certificate_type_id', 'organization']);
+  const instructor = await getUserById(env, intOrNull(body.instructor_id));
+  if (!instructor || !isInstructor(instructor)) fail(400, 'Unknown instructor');
+  const type = await getType(env, intOrNull(body.certificate_type_id));
+  const expiryDate = validDateField(body.expiry_date, 'expiry_date');
+  const ts = nowIso();
+  const res = await run(env,
+    `INSERT INTO qualifications (instructor_id, certificate_type_id, organization,
+                                 status, expiry_date, created_at, updated_at)
+     VALUES (?, ?, ?, 'approved', ?, ?, ?)`,
+    instructor.id, type.id, str(body.organization), expiryDate, ts, ts);
+  const row = await one(env, `${QUAL_SELECT} WHERE q.id = ?`, lastIdOf(res));
+  return [201, { item: qualShape(row) }];
+}
+
+async function handleQualDecision(env, id, decision, body) {
+  const q = await one(env, 'SELECT * FROM qualifications WHERE id = ?', id);
+  if (!q) fail(404, 'Qualification not found');
+  await run(env,
+    'UPDATE qualifications SET status = ?, admin_note = ?, updated_at = ? WHERE id = ?',
+    decision, str(body.admin_note), nowIso(), id);
+  const row = await one(env, `${QUAL_SELECT} WHERE q.id = ?`, id);
+  return [200, { item: qualShape(row) }];
+}
+
+async function handleProofDownload(env, id, corsHeaders) {
+  const q = await one(env, 'SELECT * FROM qualifications WHERE id = ?', id);
+  if (!q) fail(404, 'Qualification not found');
+  if (!q.proof_key) fail(404, 'No proof file for this qualification');
+  if (!env.PROOFS) fail(500, 'Proof storage is not configured');
+  const obj = await env.PROOFS.get(q.proof_key);
+  if (!obj) fail(404, 'Proof file not found');
+  const contentType = q.proof_content_type
+    || (obj.httpMetadata && obj.httpMetadata.contentType)
+    || 'application/octet-stream';
+  const filename = (q.proof_filename || 'proof').replace(/"/g, '');
+  const headers = {
+    ...corsHeaders,
+    'Content-Type': contentType,
+    'Content-Disposition': `attachment; filename="${filename}"`,
+  };
+  if (obj.body) return new Response(obj.body, { status: 200, headers });
+  return new Response(await obj.arrayBuffer(), { status: 200, headers });
+}
+
+// ------------------------------------------------------------------- students
+
+async function handleListStudents(env, user, url) {
+  requireRole(user, 'admin', 'instructor');
+  const search = str(url.searchParams.get('search'));
+  const where = [];
+  const params = [];
+  if (user.role === 'instructor' || url.searchParams.get('scope') === 'mine') {
+    where.push('(s.instructor_id = ? OR s.created_by = ?)');
+    params.push(user.id, user.id);
+  }
+  if (search) {
+    where.push('(s.name LIKE ? OR s.email LIKE ? OR s.phone LIKE ?)');
+    const like = `%${search}%`;
+    params.push(like, like, like);
+  }
+  const sql = `${STUDENT_SELECT} ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+               ORDER BY s.name LIMIT 500`;
+  const rows = await all(env, sql, ...params);
+  return [200, { items: rows.map(studentShape) }];
+}
+
+async function handleCreateStudent(env, user, body) {
+  requireRole(user, 'admin', 'instructor');
+  requireFields(body, ['name', 'email']);
+  const email = validEmail(str(body.email));
+  let instructorId = user.id; // admin's/instructor's own student by default
+  if (user.role === 'admin' && body.instructor_id !== undefined) {
+    if (body.instructor_id === null) {
+      instructorId = null;
+    } else {
+      const instructor = await getUserById(env, intOrNull(body.instructor_id));
+      if (!instructor || !isInstructor(instructor)) fail(400, 'Unknown instructor');
+      instructorId = instructor.id;
+    }
+  }
+  const student = await createStudentRecord(env, {
+    name: str(body.name), email, phone: str(body.phone),
+    createdBy: user.id, instructorId,
+  });
+  const row = await one(env, `${STUDENT_SELECT} WHERE s.id = ?`, student.id);
+  return [201, { item: studentShape(row) }];
+}
+
+async function handleStudentDetail(env, user, id) {
+  requireRole(user, 'admin', 'instructor');
+  const student = await getScopedStudent(env, user, id);
+  const certs = await all(env,
+    `${CERT_SELECT} WHERE c.student_id = ? ORDER BY c.issue_date DESC`, id);
+  const notes = await all(env,
+    `SELECT n.id, n.body, n.created_at, u.name AS author_name
+       FROM student_notes n LEFT JOIN users u ON u.id = n.author_id
+      WHERE n.student_id = ? ORDER BY n.created_at DESC`, id);
+  const classes = await all(env,
+    `SELECT e.id AS enrollment_id, e.status AS enrollment_status,
+            cl.id AS class_id, cl.title, cl.starts_at, cl.ends_at, cl.location,
+            cl.status AS class_status
+       FROM enrollments e JOIN classes cl ON cl.id = e.class_id
+      WHERE e.student_id = ? ORDER BY cl.starts_at DESC`, id);
+  return [200, {
+    item: studentShape(student),
+    certificates: certs.map(certShape),
+    notes: notes.map((n) => ({
+      id: n.id, body: n.body, author_name: n.author_name, created_at: n.created_at,
+    })),
+    classes: classes.map((c) => ({
+      id: c.enrollment_id, enrollment_id: c.enrollment_id, class_id: c.class_id,
+      title: c.title, starts_at: c.starts_at, ends_at: c.ends_at,
+      location: c.location, class_status: c.class_status,
+      enrollment_status: c.enrollment_status, status: c.enrollment_status,
+    })),
+  }];
+}
+
+// --------------------------------------------------------------- certificates
+
+async function resolveStudentForCert(env, user, body) {
+  if (body.student_id !== undefined && body.student_id !== null) {
+    return getScopedStudent(env, user, intOrNull(body.student_id));
+  }
+  if (body.new_student && typeof body.new_student === 'object') {
+    const ns = body.new_student;
+    requireFields(ns, ['name', 'email']);
+    const email = validEmail(str(ns.email));
+    // Reuse an existing record in the issuer's scope with the same email.
+    let existing;
+    if (user.role === 'instructor') {
+      existing = await one(env,
+        `${STUDENT_SELECT} WHERE s.email = ? COLLATE NOCASE
+           AND (s.instructor_id = ? OR s.created_by = ?) ORDER BY s.id LIMIT 1`,
+        email, user.id, user.id);
+    } else {
+      existing = await one(env,
+        `${STUDENT_SELECT} WHERE s.email = ? COLLATE NOCASE ORDER BY s.id LIMIT 1`, email);
+    }
+    if (existing) return existing;
+    return createStudentRecord(env, {
+      name: str(ns.name), email, phone: str(ns.phone),
+      createdBy: user.id, instructorId: user.id,
+    });
+  }
+  fail(400, 'student_id or new_student is required');
+}
+
+async function handleCreateCertificate(env, user, body) {
+  requireRole(user, 'admin', 'instructor');
+  requireFields(body, ['certificate_type_id']);
+  const type = await getType(env, intOrNull(body.certificate_type_id));
+  const issueDate = validDateField(body.issue_date, 'issue_date') || todayStr();
+  const student = await resolveStudentForCert(env, user, body);
+  const cert = await issueCertificate(env, {
+    issuer: user, student, type, issueDate, organization: body.organization,
+  });
+  return [201, { item: certShape(cert) }];
+}
+
+async function handleListCertificates(env, user, url) {
+  const filter = url.searchParams.get('filter') || 'all';
+  const search = str(url.searchParams.get('search'));
+  const where = [];
+  const params = [];
+  if (user.role === 'instructor' || url.searchParams.get('scope') === 'mine') {
+    where.push('c.instructor_id = ?');
+    params.push(user.id);
+  } else if (user.role === 'student') {
+    where.push('s.user_id = ?');
+    params.push(user.id);
+  }
+  const today = todayStr();
+  const inDays = (n) => new Date(Date.now() + n * 86400000).toISOString().slice(0, 10);
+  switch (filter) {
+    case 'all': break;
+    case 'active':
+      where.push("c.status != 'revoked' AND c.expiry_date >= ?");
+      params.push(today);
+      break;
+    case 'expiring30': case 'expiring60': case 'expiring90': {
+      const days = Number(filter.replace('expiring', ''));
+      where.push("c.status != 'revoked' AND c.expiry_date >= ? AND c.expiry_date <= ?");
+      params.push(today, inDays(days));
+      break;
+    }
+    case 'expired':
+      where.push("c.status != 'revoked' AND c.expiry_date < ?");
+      params.push(today);
+      break;
+    case 'revoked':
+      where.push("c.status = 'revoked'");
+      break;
+    default:
+      fail(400, 'Unknown filter');
+  }
+  if (search) {
+    where.push('(s.name LIKE ? OR s.email LIKE ? OR c.serial LIKE ? OR t.name LIKE ?)');
+    const like = `%${search}%`;
+    params.push(like, like, like, like);
+  }
+  const sql = `${CERT_SELECT} ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+               ORDER BY c.issue_date DESC, c.id DESC LIMIT 500`;
+  const rows = await all(env, sql, ...params);
+  return [200, { items: rows.map(certShape) }];
+}
+
+async function handleRenewCertificate(env, user, id, body) {
+  requireRole(user, 'admin', 'instructor');
+  const original = await getScopedCert(env, user, id);
+  if (original.status === 'revoked') fail(409, 'A revoked certificate cannot be renewed');
+  const type = await getType(env, original.certificate_type_id);
+  const issueDate = validDateField(body.issue_date, 'issue_date') || todayStr();
+  const student = await one(env, `${STUDENT_SELECT} WHERE s.id = ?`, original.student_id);
+  const cert = await issueCertificate(env, {
+    issuer: user, student, type, issueDate,
+    organization: body.organization || original.organization,
+    renewedFromId: original.id,
+  });
+  return [201, { item: certShape(cert) }];
+}
+
+async function handleRevokeCertificate(env, user, id) {
+  requireRole(user, 'admin', 'instructor');
+  const cert = await getScopedCert(env, user, id);
+  if (cert.status === 'revoked') fail(409, 'Certificate is already revoked');
+  const res = await run(env,
+    "UPDATE certificates SET status = 'revoked', updated_at = ? WHERE id = ? AND status != 'revoked'",
+    nowIso(), id);
+  if (changesOf(res) === 0) fail(409, 'Certificate is already revoked');
+  if (cert.token_charged && cert.instructor_id) {
+    const instructor = await getUserById(env, cert.instructor_id);
+    if (instructor && instructor.role === 'instructor') {
+      await run(env,
+        'UPDATE users SET token_balance = token_balance + 1, updated_at = ? WHERE id = ?',
+        nowIso(), cert.instructor_id);
+      await run(env,
+        `INSERT INTO token_ledger (instructor_id, delta, reason, certificate_id, created_at)
+         VALUES (?, 1, 'certificate_revoked_refund', ?, ?)`,
+        cert.instructor_id, id, nowIso());
+    }
+  }
+  const row = await one(env, `${CERT_SELECT} WHERE c.id = ?`, id);
+  return [200, { item: certShape(row) }];
+}
+
+async function handleVerifyCertificate(env, serial) {
+  const cert = await one(env, `${CERT_SELECT} WHERE c.serial = ?`, serial);
+  if (!cert) {
+    return [200, {
+      valid: false, student_name: null, type_name: null, issue_date: null,
+      expiry_date: null, status: 'not_found', organization: null,
+    }];
+  }
+  const status = certStatus(cert);
+  return [200, {
+    valid: status === 'active',
+    student_name: cert.student_name,
+    type_name: cert.type_name,
+    issue_date: cert.issue_date,
+    expiry_date: cert.expiry_date,
+    status,
+    organization: cert.organization,
+  }];
+}
+
+// --------------------------------------------------------------------- tokens
+
+async function handleMyTokens(env, user) {
+  requireRole(user, 'instructor');
+  const items = await all(env,
+    `SELECT id, delta, reason, certificate_id, created_at
+       FROM token_ledger WHERE instructor_id = ?
+      ORDER BY created_at DESC, id DESC LIMIT 200`, user.id);
+  return [200, { balance: user.token_balance, mode: user.certificate_mode, items }];
+}
+
+async function handleTokenRequest(env, user, body) {
+  requireRole(user, 'instructor');
+  const amount = intOrNull(body.amount);
+  if (!amount || amount <= 0) fail(400, 'amount must be a positive number');
+  await run(env,
+    'INSERT INTO token_requests (instructor_id, amount, note, created_at) VALUES (?, ?, ?, ?)',
+    user.id, amount, str(body.note), nowIso());
+  if (env.ADMIN_EMAIL) {
+    await queueEmail(env, env.ADMIN_EMAIL,
+      `Token request from ${user.name}`,
+      `${user.name} (${user.email}) requested ${amount} certificate token(s).` +
+      (str(body.note) ? `\n\nNote: ${str(body.note)}` : '') +
+      `\n\nCurrent balance: ${user.token_balance} (mode: ${user.certificate_mode}).`);
+  }
+  return [200, { ok: true }];
+}
+
+async function handleAdminGrantTokens(env, instructorId, body) {
+  const amount = intOrNull(body.amount);
+  if (!amount) fail(400, 'amount must be a non-zero number');
+  const instructor = await getUserById(env, instructorId);
+  if (!instructor || !isInstructor(instructor)) fail(404, 'Instructor not found');
+  if (instructor.token_balance + amount < 0) {
+    fail(400, 'Token balance cannot go below 0');
+  }
+  const res = await run(env,
+    `UPDATE users SET token_balance = token_balance + ?, updated_at = ?
+      WHERE id = ? AND token_balance + ? >= 0`,
+    amount, nowIso(), instructorId, amount);
+  if (changesOf(res) === 0) fail(400, 'Token balance cannot go below 0');
+  await run(env,
+    `INSERT INTO token_ledger (instructor_id, delta, reason, note, created_at)
+     VALUES (?, ?, ?, ?, ?)`,
+    instructorId, amount, amount > 0 ? 'admin_grant' : 'admin_adjustment',
+    str(body.note), nowIso());
+  // Mark pending requests approved when tokens are granted.
+  if (amount > 0) {
+    await run(env,
+      "UPDATE token_requests SET status = 'approved' WHERE instructor_id = ? AND status = 'pending'",
+      instructorId);
+  }
+  const updated = await getUserById(env, instructorId);
+  return [200, { ok: true, balance: updated.token_balance, item: publicUser(updated) }];
+}
+
+// ---------------------------------------------------------- instructors/admin
+
+async function qualificationsSummary(env, instructorIds, approvedOnly) {
+  const map = new Map();
+  if (instructorIds.length === 0) return map;
+  const placeholders = instructorIds.map(() => '?').join(',');
+  const rows = await all(env,
+    `SELECT q.instructor_id, q.organization, q.status, t.name AS type_name
+       FROM qualifications q JOIN certificate_types t ON t.id = q.certificate_type_id
+      WHERE q.instructor_id IN (${placeholders})
+        ${approvedOnly ? "AND q.status = 'approved'" : ''}
+      ORDER BY t.name`, ...instructorIds);
+  for (const r of rows) {
+    if (!map.has(r.instructor_id)) map.set(r.instructor_id, []);
+    map.get(r.instructor_id).push(approvedOnly
+      ? { type_name: r.type_name, organization: r.organization }
+      : { type_name: r.type_name, organization: r.organization, status: r.status });
+  }
+  return map;
+}
+
+async function handleAdminListInstructors(env, url) {
+  const status = str(url.searchParams.get('status'));
+  const rows = status
+    ? await all(env,
+      "SELECT * FROM users WHERE role IN ('instructor', 'admin') AND status = ? ORDER BY name", status)
+    : await all(env,
+      "SELECT * FROM users WHERE role IN ('instructor', 'admin') ORDER BY name");
+  const quals = await qualificationsSummary(env, rows.map((r) => r.id), false);
+  return [200, {
+    items: rows.map((r) => ({
+      ...publicUser(r),
+      qualifications: quals.get(r.id) || [],
+    })),
+  }];
+}
+
+async function handleAdminCreateInstructor(env, body) {
+  requireFields(body, ['name', 'email']);
+  const email = validEmail(str(body.email));
+  if (await getUserByEmail(env, email)) {
+    fail(409, 'An account with this email already exists');
+  }
+  let mode = 'tokens';
+  if (body.certificate_mode !== undefined) {
+    if (!['free', 'tokens'].includes(body.certificate_mode)) {
+      fail(400, 'certificate_mode must be free or tokens');
+    }
+    mode = body.certificate_mode;
+  }
+  const generated = !body.password;
+  const password = generated ? tempPassword() : validPassword(body.password);
+  const user = await insertUser(env, {
+    name: str(body.name), email, phone: str(body.phone), password,
+    role: 'instructor', status: 'active', certificateMode: mode,
+  });
+  const out = { item: publicUser(user) };
+  if (generated) out.temp_password = password;
+  return [201, out];
+}
+
+async function getInstructorOr404(env, id) {
+  const u = await getUserById(env, id);
+  if (!u || !isInstructor(u)) fail(404, 'Instructor not found');
+  return u;
+}
+
+async function handleInstructorStatus(env, id, action) {
+  const instructor = await getInstructorOr404(env, id);
+  if (instructor.role === 'admin' && (action === 'suspend' || action === 'reject')) {
+    fail(400, 'The admin account cannot be suspended or rejected');
+  }
+  if (action === 'approve') {
+    if (instructor.status === 'active') {
+      return [200, { item: publicUser(instructor) }];
+    }
+    await run(env,
+      "UPDATE users SET status = 'active', updated_at = ? WHERE id = ?", nowIso(), id);
+    const portal = env.PORTAL_URL ? `\n\nSign in: ${env.PORTAL_URL}` : '';
+    await queueEmail(env, instructor.email,
+      'Your First LifeSavers instructor account is approved',
+      `Hello ${instructor.name},\n\nYour instructor account has been approved. ` +
+      `You can now sign in, submit your qualifications, and manage your students and classes.` +
+      portal + `\n\nFirst LifeSavers`);
+  } else if (action === 'reject') {
+    await run(env,
+      "UPDATE users SET status = 'rejected', updated_at = ? WHERE id = ?", nowIso(), id);
+    await run(env, 'DELETE FROM sessions WHERE user_id = ?', id);
+  } else if (action === 'suspend') {
+    await run(env,
+      "UPDATE users SET status = 'suspended', updated_at = ? WHERE id = ?", nowIso(), id);
+    await run(env, 'DELETE FROM sessions WHERE user_id = ?', id);
+  } else if (action === 'reactivate') {
+    await run(env,
+      "UPDATE users SET status = 'active', updated_at = ? WHERE id = ?", nowIso(), id);
+  }
+  const updated = await getUserById(env, id);
+  return [200, { item: publicUser(updated) }];
+}
+
+async function handleAdminPatchInstructor(env, id, body) {
+  const target = await getInstructorOr404(env, id);
+  if (target.role === 'admin' && body.status === 'suspended') {
+    fail(400, 'The admin account cannot be suspended');
+  }
+  const sets = [];
+  const params = [];
+  if (body.certificate_mode !== undefined) {
+    if (!['free', 'tokens'].includes(body.certificate_mode)) {
+      fail(400, 'certificate_mode must be free or tokens');
+    }
+    sets.push('certificate_mode = ?');
+    params.push(body.certificate_mode);
+  }
+  if (body.can_see_directory !== undefined) {
+    sets.push('can_see_directory = ?');
+    params.push(boolVal(body.can_see_directory) ? 1 : 0);
+  }
+  if (body.status !== undefined) {
+    if (!['active', 'suspended'].includes(body.status)) {
+      fail(400, 'status must be active or suspended');
+    }
+    sets.push('status = ?');
+    params.push(body.status);
+  }
+  if (body.name !== undefined) {
+    if (!str(body.name)) fail(400, 'name is required');
+    sets.push('name = ?');
+    params.push(str(body.name));
+  }
+  if (body.phone !== undefined) {
+    sets.push('phone = ?');
+    params.push(str(body.phone));
+  }
+  if (sets.length === 0) fail(400, 'Nothing to update');
+  sets.push('updated_at = ?');
+  params.push(nowIso(), id);
+  await run(env, `UPDATE users SET ${sets.join(', ')} WHERE id = ?`, ...params);
+  if (body.status === 'suspended') {
+    await run(env, 'DELETE FROM sessions WHERE user_id = ?', id);
+  }
+  const updated = await getUserById(env, id);
+  return [200, { item: publicUser(updated) }];
+}
+
+async function getSetting(env, key, fallback) {
+  const row = await one(env, 'SELECT value FROM settings WHERE key = ?', key);
+  return row ? row.value : fallback;
+}
+
+async function handleDirectory(env, user) {
+  requireRole(user, 'admin', 'instructor');
+  if (user.role === 'instructor') {
+    const globalOn = (await getSetting(env, 'instructors_can_see_directory', '0')) === '1';
+    if (!globalOn || !user.can_see_directory) {
+      fail(403, 'The instructor directory is not available');
+    }
+  }
+  const rows = await all(env,
+    `SELECT * FROM users
+      WHERE role IN ('instructor', 'admin') AND status = 'active' AND id != ?
+      ORDER BY name`, user.id);
+  const quals = await qualificationsSummary(env, rows.map((r) => r.id), true);
+  return [200, {
+    items: rows.map((r) => ({
+      id: r.id, name: r.name, phone: r.phone,
+      qualifications: quals.get(r.id) || [],
+    })),
+  }];
+}
+
+async function handleDashboard(env) {
+  const today = todayStr();
+  const in30 = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
+  const count = async (sql, ...params) => {
+    const row = await one(env, sql, ...params);
+    return row ? row.n : 0;
+  };
+  const counts = {
+    pending_instructors: await count(
+      "SELECT COUNT(*) AS n FROM users WHERE role = 'instructor' AND status = 'pending'"),
+    pending_qualifications: await count(
+      "SELECT COUNT(*) AS n FROM qualifications WHERE status = 'pending'"),
+    instructors: await count(
+      "SELECT COUNT(*) AS n FROM users WHERE role IN ('instructor', 'admin') AND status = 'active'"),
+    students: await count('SELECT COUNT(*) AS n FROM students'),
+    certificates: await count('SELECT COUNT(*) AS n FROM certificates'),
+    expiring30: await count(
+      "SELECT COUNT(*) AS n FROM certificates WHERE status != 'revoked' AND expiry_date >= ? AND expiry_date <= ?",
+      today, in30),
+    expired: await count(
+      "SELECT COUNT(*) AS n FROM certificates WHERE status != 'revoked' AND expiry_date < ?",
+      today),
+    open_jobs: await count("SELECT COUNT(*) AS n FROM jobs WHERE status = 'open'"),
+    upcoming_classes: await count(
+      "SELECT COUNT(*) AS n FROM classes WHERE status = 'scheduled' AND substr(starts_at, 1, 10) >= ?",
+      today),
+    queued_emails: await count(
+      "SELECT COUNT(*) AS n FROM email_outbox WHERE status = 'queued'"),
+  };
+  return [200, { counts }];
+}
+
+// -------------------------------------------------------------------- classes
+
+function validateClassFields(body, partial) {
+  const out = {};
+  if (!partial || body.title !== undefined) {
+    if (!str(body.title)) fail(400, 'title is required');
+    out.title = str(body.title);
+  }
+  if (body.certificate_type_id !== undefined) {
+    out.certificate_type_id = body.certificate_type_id === null
+      ? null : intOrNull(body.certificate_type_id);
+    if (body.certificate_type_id !== null && !out.certificate_type_id) {
+      fail(400, 'certificate_type_id must be a number');
+    }
+  }
+  if (!partial || body.starts_at !== undefined) {
+    const v = validDateTimeField(body.starts_at, 'starts_at');
+    if (!v) fail(400, 'starts_at is required');
+    out.starts_at = v;
+  }
+  if (body.ends_at !== undefined) out.ends_at = validDateTimeField(body.ends_at, 'ends_at');
+  if (body.location !== undefined) out.location = str(body.location);
+  if (body.capacity !== undefined) {
+    if (body.capacity === null || body.capacity === '') {
+      out.capacity = null;
+    } else {
+      const cap = intOrNull(body.capacity);
+      if (!cap || cap <= 0) fail(400, 'capacity must be a positive number');
+      out.capacity = cap;
+    }
+  }
+  if (body.price_note !== undefined) out.price_note = str(body.price_note);
+  if (body.description !== undefined) out.description = str(body.description);
+  if (body.visibility !== undefined) {
+    if (!['public', 'private'].includes(body.visibility)) {
+      fail(400, 'visibility must be public or private');
+    }
+    out.visibility = body.visibility;
+  }
+  if (body.status !== undefined) {
+    if (!['scheduled', 'cancelled', 'completed'].includes(body.status)) {
+      fail(400, 'status must be scheduled, cancelled, or completed');
+    }
+    out.status = body.status;
+  }
+  return out;
+}
+
+async function handlePublicClasses(env) {
+  const rows = await all(env,
+    `${CLASS_SELECT}
+      WHERE cl.visibility = 'public' AND cl.status = 'scheduled'
+        AND substr(cl.starts_at, 1, 10) >= ?
+      ORDER BY cl.starts_at LIMIT 200`, todayStr());
+  return [200, { items: rows.map(classShape) }];
+}
+
+async function enrollmentStatusFor(env, cls) {
+  if (cls.capacity === null || cls.capacity === undefined) return 'confirmed';
+  const row = await one(env,
+    "SELECT COUNT(*) AS n FROM enrollments WHERE class_id = ? AND status = 'confirmed'",
+    cls.id);
+  return row.n < cls.capacity ? 'confirmed' : 'waitlisted';
+}
+
+async function handlePublicJoin(env, classId, body) {
+  requireFields(body, ['name', 'email']);
+  const email = validEmail(str(body.email));
+  const cls = await getClass(env, classId);
+  if (!cls || cls.visibility !== 'public') fail(404, 'Class not found');
+  if (cls.status !== 'scheduled') fail(409, 'This class is not open for joining');
+  const existing = await one(env,
+    `SELECT * FROM enrollments
+      WHERE class_id = ? AND email = ? COLLATE NOCASE AND status != 'cancelled'
+      ORDER BY id LIMIT 1`, classId, email);
+  if (existing) return [201, { item: enrollmentShape(existing), ...enrollmentShape(existing) }];
+
+  // Link an existing student record owned by the class instructor, if any.
+  let studentId = null;
+  const classOwnerId = cls.owner_instructor_id || cls.created_by;
+  if (classOwnerId) {
+    const s = await one(env,
+      `SELECT id FROM students WHERE email = ? COLLATE NOCASE
+         AND (instructor_id = ? OR created_by = ?) ORDER BY id LIMIT 1`,
+      email, classOwnerId, classOwnerId);
+    if (s) studentId = s.id;
+  }
+  const status = await enrollmentStatusFor(env, cls);
+  const res = await run(env,
+    `INSERT INTO enrollments (class_id, name, email, phone, note, status, student_id, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    classId, str(body.name), email, str(body.phone), str(body.note),
+    status, studentId, nowIso());
+  const enrollment = await one(env, 'SELECT * FROM enrollments WHERE id = ?', lastIdOf(res));
+
+  const when = cls.starts_at;
+  await queueEmail(env, email,
+    status === 'confirmed'
+      ? `You're booked: ${cls.title}`
+      : `Waitlist: ${cls.title}`,
+    `Hello ${str(body.name)},\n\n` +
+    (status === 'confirmed'
+      ? `You are confirmed for "${cls.title}" on ${when}` +
+        (cls.location ? ` at ${cls.location}` : '') + '.'
+      : `The class "${cls.title}" on ${when} is full, so you have been added to the waitlist. ` +
+        `We will contact you if a seat opens.`) +
+    `\n\nFirst LifeSavers`);
+
+  // Notify the owner instructor, or the admin for admin-run classes.
+  let notifyEmail = env.ADMIN_EMAIL || null;
+  if (classOwnerId) {
+    const owner = await getUserById(env, classOwnerId);
+    if (owner) notifyEmail = owner.email;
+  }
+  if (notifyEmail) {
+    await queueEmail(env, notifyEmail,
+      `New ${status} join for ${cls.title}`,
+      `${str(body.name)} (${email}${str(body.phone) ? ', ' + str(body.phone) : ''}) ` +
+      `${status === 'confirmed' ? 'joined' : 'joined the waitlist for'} ` +
+      `"${cls.title}" on ${when}.` +
+      (str(body.note) ? `\n\nNote: ${str(body.note)}` : ''));
+  }
+  return [201, { item: enrollmentShape(enrollment), ...enrollmentShape(enrollment) }];
+}
+
+async function handleListClasses(env, user, url) {
+  requireRole(user, 'admin', 'instructor');
+  let rows;
+  if (user.role === 'admin' && !(url && url.searchParams.get('scope') === 'mine')) {
+    rows = await all(env, `${CLASS_SELECT} ORDER BY cl.starts_at DESC LIMIT 500`);
+  } else {
+    rows = await all(env,
+      `${CLASS_SELECT}
+        WHERE cl.owner_instructor_id = ? OR cl.created_by = ?
+        ORDER BY cl.starts_at DESC LIMIT 500`, user.id, user.id);
+  }
+  return [200, { items: rows.map(classShape) }];
+}
+
+async function handleCreateClass(env, user, body) {
+  requireRole(user, 'admin', 'instructor');
+  const fields = validateClassFields(body, false);
+  if (fields.certificate_type_id) await getType(env, fields.certificate_type_id);
+  let ownerId = user.id; // admin's/instructor's own class by default
+  if (user.role === 'admin'
+      && body.owner_instructor_id !== undefined && body.owner_instructor_id !== null) {
+    const owner = await getInstructorOr404(env, intOrNull(body.owner_instructor_id));
+    ownerId = owner.id;
+  }
+  const ts = nowIso();
+  const res = await run(env,
+    `INSERT INTO classes (title, certificate_type_id, starts_at, ends_at, location,
+                          capacity, price_note, description, visibility, created_by,
+                          owner_instructor_id, status, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled', ?, ?)`,
+    fields.title, fields.certificate_type_id || null, fields.starts_at,
+    fields.ends_at || null, fields.location || null,
+    fields.capacity === undefined ? null : fields.capacity,
+    fields.price_note || null, fields.description || null,
+    fields.visibility || 'public', user.id, ownerId, ts, ts);
+  const cls = await getClass(env, lastIdOf(res));
+  return [201, { item: classShape(cls) }];
+}
+
+async function handlePatchClass(env, user, id, body) {
+  requireRole(user, 'admin', 'instructor');
+  await getOwnedClass(env, user, id);
+  const fields = validateClassFields(body, true);
+  if (fields.certificate_type_id) await getType(env, fields.certificate_type_id);
+  if (user.role === 'admin'
+      && body.owner_instructor_id !== undefined) {
+    if (body.owner_instructor_id === null) {
+      fields.owner_instructor_id = null;
+    } else {
+      const owner = await getInstructorOr404(env, intOrNull(body.owner_instructor_id));
+      fields.owner_instructor_id = owner.id;
+    }
+  }
+  const keys = Object.keys(fields);
+  if (keys.length === 0) fail(400, 'Nothing to update');
+  const sets = keys.map((k) => `${k} = ?`).join(', ');
+  await run(env,
+    `UPDATE classes SET ${sets}, updated_at = ? WHERE id = ?`,
+    ...keys.map((k) => fields[k]), nowIso(), id);
+  const cls = await getClass(env, id);
+  return [200, { item: classShape(cls) }];
+}
+
+async function handleListEnrollments(env, user, classId) {
+  requireRole(user, 'admin', 'instructor');
+  await getOwnedClass(env, user, classId);
+  const rows = await all(env,
+    'SELECT * FROM enrollments WHERE class_id = ? ORDER BY created_at, id', classId);
+  return [200, { items: rows.map(enrollmentShape) }];
+}
+
+async function handleManualEnrollment(env, user, classId, body) {
+  requireRole(user, 'admin', 'instructor');
+  const cls = await getOwnedClass(env, user, classId);
+  requireFields(body, ['name', 'email']);
+  const email = validEmail(str(body.email));
+  const existing = await one(env,
+    `SELECT * FROM enrollments
+      WHERE class_id = ? AND email = ? COLLATE NOCASE AND status != 'cancelled'
+      ORDER BY id LIMIT 1`, classId, email);
+  if (existing) return [201, { item: enrollmentShape(existing) }];
+
+  // Creates/links a student record owned by the class instructor.
+  const ownerId = cls.owner_instructor_id || cls.created_by || null;
+  let student = ownerId
+    ? await one(env,
+      `${STUDENT_SELECT} WHERE s.email = ? COLLATE NOCASE
+         AND (s.instructor_id = ? OR s.created_by = ?) ORDER BY s.id LIMIT 1`,
+      email, ownerId, ownerId)
+    : await one(env,
+      `${STUDENT_SELECT} WHERE s.email = ? COLLATE NOCASE ORDER BY s.id LIMIT 1`, email);
+  if (!student) {
+    student = await createStudentRecord(env, {
+      name: str(body.name), email, phone: str(body.phone),
+      createdBy: user.id, instructorId: ownerId,
+    });
+  }
+  const status = await enrollmentStatusFor(env, cls);
+  const res = await run(env,
+    `INSERT INTO enrollments (class_id, name, email, phone, note, status, student_id, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    classId, str(body.name), email, str(body.phone), str(body.note),
+    status, student.id, nowIso());
+  const enrollment = await one(env, 'SELECT * FROM enrollments WHERE id = ?', lastIdOf(res));
+  return [201, { item: enrollmentShape(enrollment) }];
+}
+
+async function handleIssueClassCertificates(env, user, classId, body) {
+  requireRole(user, 'admin', 'instructor');
+  const cls = await getOwnedClass(env, user, classId);
+  const typeId = intOrNull(body.certificate_type_id) || cls.certificate_type_id;
+  if (!typeId) fail(400, 'certificate_type_id is required');
+  const type = await getType(env, typeId);
+  const issueDate = validDateField(body.issue_date, 'issue_date') || todayStr();
+  const enrollments = await all(env,
+    `SELECT * FROM enrollments
+      WHERE class_id = ? AND status = 'confirmed' ORDER BY id`, classId);
+  const issued = [];
+  const skipped = [];
+  for (const enrollment of enrollments) {
+    if (!enrollment.student_id) {
+      skipped.push({ enrollment_id: enrollment.id, reason: 'no_student_record' });
+      continue;
+    }
+    const student = await one(env,
+      `${STUDENT_SELECT} WHERE s.id = ?`, enrollment.student_id);
+    if (!student) {
+      skipped.push({ enrollment_id: enrollment.id, reason: 'no_student_record' });
+      continue;
+    }
+    try {
+      const cert = await issueCertificate(env, {
+        issuer: user, student, type, issueDate,
+        organization: body.organization,
+      });
+      issued.push(certShape(cert));
+    } catch (err) {
+      if (err instanceof ApiError) {
+        skipped.push({ enrollment_id: enrollment.id, reason: err.message });
+      } else {
+        throw err;
+      }
+    }
+  }
+  return [200, { issued, skipped }];
+}
+
+// ----------------------------------------------------------------------- jobs
+
+function validateJobFields(body, partial) {
+  const out = {};
+  if (!partial || body.title !== undefined) {
+    if (!str(body.title)) fail(400, 'title is required');
+    out.title = str(body.title);
+  }
+  if (body.certificate_type_id !== undefined) {
+    out.certificate_type_id = body.certificate_type_id === null
+      ? null : intOrNull(body.certificate_type_id);
+    if (body.certificate_type_id !== null && !out.certificate_type_id) {
+      fail(400, 'certificate_type_id must be a number');
+    }
+  }
+  if (body.starts_at !== undefined) {
+    out.starts_at = validDateTimeField(body.starts_at, 'starts_at');
+  }
+  if (body.location !== undefined) out.location = str(body.location);
+  if (body.pay_note !== undefined) out.pay_note = str(body.pay_note);
+  if (body.description !== undefined) out.description = str(body.description);
+  if (body.status !== undefined) {
+    if (!['open', 'filled', 'closed'].includes(body.status)) {
+      fail(400, 'status must be open, filled, or closed');
+    }
+    out.status = body.status;
+  }
+  return out;
+}
+
+async function handleListJobs(env, user) {
+  requireRole(user, 'admin', 'instructor');
+  let rows;
+  if (user.role === 'admin') {
+    rows = await all(env, `${JOB_SELECT} ORDER BY j.created_at DESC LIMIT 500`);
+  } else {
+    rows = await all(env,
+      `${JOB_SELECT}
+        WHERE j.status = 'open' OR j.assigned_instructor_id = ?
+        ORDER BY j.created_at DESC LIMIT 500`, user.id);
+  }
+  return [200, { items: rows.map(jobShape) }];
+}
+
+async function handleApplyJob(env, user, jobId, body) {
+  requireRole(user, 'instructor');
+  const job = await one(env, 'SELECT * FROM jobs WHERE id = ?', jobId);
+  if (!job) fail(404, 'Job not found');
+  if (job.status !== 'open') fail(409, 'This job is not open');
+  if (job.certificate_type_id && user.role !== 'admin') {
+    const qual = await approvedQualification(
+      env, user.id, job.certificate_type_id, todayStr());
+    if (!qual) {
+      const type = await one(env,
+        'SELECT name FROM certificate_types WHERE id = ?', job.certificate_type_id);
+      fail(403, `You must hold an approved qualification for ${type ? type.name : 'this subject'} to apply`);
+    }
+  }
+  const existing = await one(env,
+    'SELECT id FROM job_applications WHERE job_id = ? AND instructor_id = ?',
+    jobId, user.id);
+  if (existing) fail(409, 'You have already applied for this job');
+  const res = await run(env,
+    `INSERT INTO job_applications (job_id, instructor_id, note, status, created_at)
+     VALUES (?, ?, ?, 'pending', ?)`,
+    jobId, user.id, str(body.note), nowIso());
+  return [201, {
+    ok: true,
+    item: {
+      id: lastIdOf(res), job_id: jobId, instructor_id: user.id,
+      note: str(body.note), status: 'pending', created_at: nowIso(),
+    },
+  }];
+}
+
+async function handleAssignJob(env, jobId, body) {
+  requireFields(body, ['instructor_id']);
+  const job = await one(env, 'SELECT * FROM jobs WHERE id = ?', jobId);
+  if (!job) fail(404, 'Job not found');
+  const instructor = await getInstructorOr404(env, intOrNull(body.instructor_id));
+  if (instructor.status !== 'active') fail(400, 'Instructor is not active');
+  await run(env,
+    "UPDATE jobs SET status = 'filled', assigned_instructor_id = ?, updated_at = ? WHERE id = ?",
+    instructor.id, nowIso(), jobId);
+  await run(env,
+    "UPDATE job_applications SET status = 'assigned' WHERE job_id = ? AND instructor_id = ?",
+    jobId, instructor.id);
+  await run(env,
+    "UPDATE job_applications SET status = 'rejected' WHERE job_id = ? AND instructor_id != ? AND status = 'pending'",
+    jobId, instructor.id);
+  await queueEmail(env, instructor.email,
+    `You've been assigned: ${job.title}`,
+    `Hello ${instructor.name},\n\nYou have been assigned to "${job.title}"` +
+    (job.starts_at ? ` on ${job.starts_at}` : '') +
+    (job.location ? ` at ${job.location}` : '') + '.' +
+    (job.pay_note ? `\nPay: ${job.pay_note}` : '') +
+    (job.description ? `\n\n${job.description}` : '') +
+    `\n\nFirst LifeSavers`);
+  const row = await one(env, `${JOB_SELECT} WHERE j.id = ?`, jobId);
+  return [200, { item: jobShape(row) }];
+}
+
+// ---------------------------------------------------------------------- email
+
+async function handleListEmails(env, url) {
+  const status = str(url.searchParams.get('status'));
+  const rows = status
+    ? await all(env,
+      'SELECT * FROM email_outbox WHERE status = ? ORDER BY created_at DESC, id DESC LIMIT 200',
+      status)
+    : await all(env,
+      'SELECT * FROM email_outbox ORDER BY created_at DESC, id DESC LIMIT 200');
+  return [200, {
+    items: rows.map((r) => ({
+      id: r.id, to_email: r.to_email, subject: r.subject, status: r.status,
+      provider: r.provider, error: r.error, created_at: r.created_at,
+      sent_at: r.sent_at, body_preview: (r.body || '').slice(0, 200),
+    })),
+  }];
+}
+
+async function handleProcessEmails(env) {
+  const queued = await all(env,
+    `SELECT * FROM email_outbox WHERE status IN ('queued', 'failed')
+      ORDER BY created_at, id LIMIT 50`);
+  if (!env.RESEND_API_KEY || !env.EMAIL_FROM) {
+    return [200, { sent: 0, failed: 0, skipped: queued.length }];
+  }
+  let sent = 0;
+  let failed = 0;
+  for (const row of queued) {
+    const result = await attemptSend(env, row);
+    if (result === 'sent') sent++;
+    else if (result === 'failed') failed++;
+  }
+  return [200, { sent, failed, skipped: 0 }];
+}
+
+// ------------------------------------------------------------------ CORS/http
+
+function corsHeaders(env, request) {
+  const origin = request.headers.get('Origin');
+  if (!origin) return {};
+  const allowed = String(env.ALLOWED_ORIGINS || '')
+    .split(',').map((s) => s.trim()).filter(Boolean);
+  let ok = allowed.includes(origin) || allowed.includes('*');
+  if (!ok) {
+    try {
+      const u = new URL(origin);
+      // Localhost on any port is allowed for development.
+      ok = u.hostname === 'localhost' || u.hostname === '127.0.0.1';
+    } catch { ok = false; }
+  }
+  if (!ok) return {};
+  return {
+    'Access-Control-Allow-Origin': origin,
+    'Access-Control-Allow-Methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+    'Access-Control-Max-Age': '86400',
+    Vary: 'Origin',
+  };
+}
+
+function jsonResponse(status, data, cors) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { 'Content-Type': 'application/json', ...cors },
+  });
+}
+
+async function readJsonBody(request) {
+  const text = await request.text();
+  if (!text) return {};
+  try {
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      fail(400, 'JSON body must be an object');
+    }
+    return parsed;
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    fail(400, 'Invalid JSON body');
+  }
+}
+
+// --------------------------------------------------------------------- router
+
+export async function handleRequest(request, env) {
+  const cors = corsHeaders(env, request);
+  try {
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: cors });
+    }
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, '') || '/';
+    const method = request.method;
+    const seg = path.split('/').filter(Boolean); // e.g. ['api','classes','3','join']
+    const idAt = (i) => {
+      const n = Number(seg[i]);
+      return Number.isInteger(n) && n > 0 ? n : null;
+    };
+
+    const respond = ([status, data]) => jsonResponse(status, data, cors);
+
+    // ---- public routes
+    if (method === 'GET' && path === '/api/health') {
+      return respond([200, { ok: true }]);
+    }
+    if (method === 'POST' && path === '/api/setup/first-admin') {
+      return respond(await handleSetupFirstAdmin(env, await readJsonBody(request)));
+    }
+    if (method === 'POST' && path === '/api/auth/signup-instructor') {
+      return respond(await handleSignupInstructor(env, await readJsonBody(request)));
+    }
+    if (method === 'POST' && path === '/api/auth/login') {
+      return respond(await handleLogin(env, await readJsonBody(request)));
+    }
+    if (method === 'POST' && path === '/api/auth/student-claim-request') {
+      return respond(await handleStudentClaimRequest(env, await readJsonBody(request)));
+    }
+    if (method === 'POST' && path === '/api/auth/student-claim') {
+      return respond(await handleStudentClaim(env, await readJsonBody(request)));
+    }
+    if (method === 'POST' && path === '/api/auth/logout') {
+      const header = request.headers.get('Authorization') || '';
+      const match = header.match(/^Bearer\s+(.+)$/i);
+      if (match) {
+        await run(env, 'DELETE FROM sessions WHERE token_hash = ?',
+          await sha256Hex(match[1].trim()));
+      }
+      return respond([200, { ok: true }]);
+    }
+    if (method === 'GET' && path === '/api/certificate-types') {
+      // Public; an admin token (if sent) unlocks ?all=1.
+      let user = null;
+      if (request.headers.get('Authorization')) {
+        try { user = await authenticate(env, request); } catch { user = null; }
+      }
+      return respond(await handleListTypes(env, user, url));
+    }
+    if (method === 'GET' && path === '/api/public/classes') {
+      return respond(await handlePublicClasses(env));
+    }
+    if (method === 'POST' && seg[0] === 'api' && seg[1] === 'public'
+        && seg[2] === 'classes' && idAt(3) && seg[4] === 'join' && seg.length === 5) {
+      return respond(await handlePublicJoin(env, idAt(3), await readJsonBody(request)));
+    }
+    if (method === 'GET' && seg[0] === 'api' && seg[1] === 'certificates'
+        && seg[2] === 'verify' && seg[3] && seg.length === 4) {
+      return respond(await handleVerifyCertificate(env, decodeURIComponent(seg[3])));
+    }
+
+    // ---- everything below requires an active session
+    const user = await authenticate(env, request);
+    const body = (method === 'POST' || method === 'PATCH' || method === 'PUT')
+      && !(request.headers.get('Content-Type') || '').includes('multipart/form-data')
+      ? await readJsonBody(request)
+      : {};
+
+    if (method === 'GET' && path === '/api/auth/me') {
+      return respond([200, { user: publicUser(user) }]);
+    }
+    if (method === 'POST' && path === '/api/auth/change-password') {
+      requireFields(body, ['current_password', 'new_password']);
+      const fresh = await getUserById(env, user.id);
+      if (!(await verifyPassword(String(body.current_password), fresh.password_hash))) {
+        fail(401, 'Current password is incorrect');
+      }
+      const newPassword = validPassword(body.new_password);
+      await run(env, 'UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?',
+        await hashPassword(newPassword), nowIso(), user.id);
+      await run(env,
+        'DELETE FROM sessions WHERE user_id = ? AND token_hash != ?',
+        user.id, user._token_hash);
+      return respond([200, { ok: true }]);
+    }
+
+    // ---- certificate types (admin)
+    if (method === 'POST' && path === '/api/admin/certificate-types') {
+      requireRole(user, 'admin');
+      const fields = validateTypeFields(body, false);
+      const dupe = await one(env,
+        'SELECT id FROM certificate_types WHERE code = ? COLLATE NOCASE', fields.code);
+      if (dupe) fail(409, 'A certificate type with this code already exists');
+      const ts = nowIso();
+      const res = await run(env,
+        `INSERT INTO certificate_types (name, code, validity_months, description, active, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        fields.name, fields.code, fields.validity_months,
+        fields.description || null,
+        fields.active === undefined ? 1 : fields.active, ts, ts);
+      const row = await one(env, 'SELECT * FROM certificate_types WHERE id = ?', lastIdOf(res));
+      return respond([201, { item: typeShape(row) }]);
+    }
+    if (method === 'PATCH' && seg[0] === 'api' && seg[1] === 'admin'
+        && seg[2] === 'certificate-types' && idAt(3) && seg.length === 4) {
+      requireRole(user, 'admin');
+      const existing = await one(env,
+        'SELECT * FROM certificate_types WHERE id = ?', idAt(3));
+      if (!existing) fail(404, 'Certificate type not found');
+      const fields = validateTypeFields(body, true);
+      if (fields.code) {
+        const dupe = await one(env,
+          'SELECT id FROM certificate_types WHERE code = ? COLLATE NOCASE AND id != ?',
+          fields.code, idAt(3));
+        if (dupe) fail(409, 'A certificate type with this code already exists');
+      }
+      const keys = Object.keys(fields);
+      if (keys.length === 0) fail(400, 'Nothing to update');
+      await run(env,
+        `UPDATE certificate_types SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = ?
+          WHERE id = ?`,
+        ...keys.map((k) => fields[k]), nowIso(), idAt(3));
+      const row = await one(env, 'SELECT * FROM certificate_types WHERE id = ?', idAt(3));
+      return respond([200, { item: typeShape(row) }]);
+    }
+
+    // ---- qualifications
+    if (method === 'GET' && path === '/api/my/qualifications') {
+      requireRole(user, 'instructor');
+      const rows = await all(env,
+        `${QUAL_SELECT} WHERE q.instructor_id = ? ORDER BY q.created_at DESC`, user.id);
+      return respond([200, { items: rows.map(qualShape) }]);
+    }
+    if (method === 'POST' && path === '/api/my/qualifications') {
+      return respond(await handleSubmitQualification(env, user, request));
+    }
+    if (method === 'GET' && path === '/api/admin/qualifications') {
+      requireRole(user, 'admin');
+      const status = str(url.searchParams.get('status'));
+      const rows = status
+        ? await all(env, `${QUAL_SELECT} WHERE q.status = ? ORDER BY q.created_at DESC`, status)
+        : await all(env, `${QUAL_SELECT} ORDER BY q.created_at DESC LIMIT 500`);
+      return respond([200, { items: rows.map(qualShape) }]);
+    }
+    if (method === 'POST' && path === '/api/admin/qualifications') {
+      requireRole(user, 'admin');
+      return respond(await handleAdminCreateQualification(env, body));
+    }
+    if (method === 'POST' && seg[0] === 'api' && seg[1] === 'admin'
+        && seg[2] === 'qualifications' && idAt(3)
+        && (seg[4] === 'approve' || seg[4] === 'reject') && seg.length === 5) {
+      requireRole(user, 'admin');
+      return respond(await handleQualDecision(
+        env, idAt(3), seg[4] === 'approve' ? 'approved' : 'rejected', body));
+    }
+    if (method === 'GET' && seg[0] === 'api' && seg[1] === 'admin'
+        && seg[2] === 'qualifications' && idAt(3) && seg[4] === 'proof'
+        && seg.length === 5) {
+      requireRole(user, 'admin');
+      return await handleProofDownload(env, idAt(3), cors);
+    }
+
+    // ---- students & notes
+    if (method === 'GET' && path === '/api/students') {
+      return respond(await handleListStudents(env, user, url));
+    }
+    if (method === 'POST' && path === '/api/students') {
+      return respond(await handleCreateStudent(env, user, body));
+    }
+    if (method === 'GET' && seg[0] === 'api' && seg[1] === 'students'
+        && idAt(2) && seg.length === 3) {
+      return respond(await handleStudentDetail(env, user, idAt(2)));
+    }
+    if (method === 'PATCH' && seg[0] === 'api' && seg[1] === 'students'
+        && idAt(2) && seg.length === 3) {
+      requireRole(user, 'admin', 'instructor');
+      await getScopedStudent(env, user, idAt(2));
+      const sets = [];
+      const params = [];
+      if (body.name !== undefined) {
+        if (!str(body.name)) fail(400, 'name is required');
+        sets.push('name = ?'); params.push(str(body.name));
+      }
+      if (body.email !== undefined) {
+        sets.push('email = ?'); params.push(validEmail(str(body.email)));
+      }
+      if (body.phone !== undefined) {
+        sets.push('phone = ?'); params.push(str(body.phone));
+      }
+      if (sets.length === 0) fail(400, 'Nothing to update');
+      sets.push('updated_at = ?');
+      params.push(nowIso(), idAt(2));
+      await run(env, `UPDATE students SET ${sets.join(', ')} WHERE id = ?`, ...params);
+      if (body.email !== undefined) {
+        const updated = await one(env, 'SELECT * FROM students WHERE id = ?', idAt(2));
+        await linkStudentUser(env, updated);
+      }
+      const row = await one(env, `${STUDENT_SELECT} WHERE s.id = ?`, idAt(2));
+      return respond([200, { item: studentShape(row) }]);
+    }
+    if (method === 'POST' && seg[0] === 'api' && seg[1] === 'students'
+        && idAt(2) && seg[3] === 'notes' && seg.length === 4) {
+      requireRole(user, 'admin', 'instructor');
+      await getScopedStudent(env, user, idAt(2));
+      requireFields(body, ['body']);
+      const res = await run(env,
+        'INSERT INTO student_notes (student_id, author_id, body, created_at) VALUES (?, ?, ?, ?)',
+        idAt(2), user.id, str(body.body), nowIso());
+      return respond([201, {
+        item: {
+          id: lastIdOf(res), body: str(body.body),
+          author_name: user.name, created_at: nowIso(),
+        },
+      }]);
+    }
+
+    // ---- certificates
+    if (method === 'POST' && path === '/api/certificates') {
+      return respond(await handleCreateCertificate(env, user, body));
+    }
+    if (method === 'GET' && path === '/api/certificates') {
+      return respond(await handleListCertificates(env, user, url));
+    }
+    if (method === 'GET' && seg[0] === 'api' && seg[1] === 'certificates'
+        && idAt(2) && seg.length === 3) {
+      const cert = await getScopedCert(env, user, idAt(2));
+      return respond([200, { item: certShape(cert) }]);
+    }
+    if (method === 'POST' && seg[0] === 'api' && seg[1] === 'certificates'
+        && idAt(2) && seg[3] === 'renew' && seg.length === 4) {
+      return respond(await handleRenewCertificate(env, user, idAt(2), body));
+    }
+    if (method === 'POST' && seg[0] === 'api' && seg[1] === 'certificates'
+        && idAt(2) && seg[3] === 'revoke' && seg.length === 4) {
+      return respond(await handleRevokeCertificate(env, user, idAt(2)));
+    }
+
+    // ---- tokens
+    if (method === 'GET' && path === '/api/my/tokens') {
+      return respond(await handleMyTokens(env, user));
+    }
+    if (method === 'POST' && path === '/api/my/tokens/request') {
+      return respond(await handleTokenRequest(env, user, body));
+    }
+    if (method === 'POST' && seg[0] === 'api' && seg[1] === 'admin'
+        && seg[2] === 'instructors' && idAt(3) && seg[4] === 'tokens'
+        && seg.length === 5) {
+      requireRole(user, 'admin');
+      return respond(await handleAdminGrantTokens(env, idAt(3), body));
+    }
+
+    // ---- instructors & admin
+    if (method === 'GET' && path === '/api/admin/instructors') {
+      requireRole(user, 'admin');
+      return respond(await handleAdminListInstructors(env, url));
+    }
+    if (method === 'POST' && path === '/api/admin/instructors') {
+      requireRole(user, 'admin');
+      return respond(await handleAdminCreateInstructor(env, body));
+    }
+    if (method === 'PATCH' && seg[0] === 'api' && seg[1] === 'admin'
+        && seg[2] === 'instructors' && idAt(3) && seg.length === 4) {
+      requireRole(user, 'admin');
+      return respond(await handleAdminPatchInstructor(env, idAt(3), body));
+    }
+    if (method === 'POST' && seg[0] === 'api' && seg[1] === 'admin'
+        && seg[2] === 'instructors' && idAt(3)
+        && ['approve', 'reject', 'suspend', 'reactivate'].includes(seg[4])
+        && seg.length === 5) {
+      requireRole(user, 'admin');
+      return respond(await handleInstructorStatus(env, idAt(3), seg[4]));
+    }
+    if (method === 'GET' && path === '/api/directory') {
+      return respond(await handleDirectory(env, user));
+    }
+    if (method === 'GET' && path === '/api/admin/settings') {
+      requireRole(user, 'admin');
+      const v = await getSetting(env, 'instructors_can_see_directory', '0');
+      return respond([200, { instructors_can_see_directory: v === '1' }]);
+    }
+    if (method === 'PATCH' && path === '/api/admin/settings') {
+      requireRole(user, 'admin');
+      if (body.instructors_can_see_directory === undefined) {
+        fail(400, 'instructors_can_see_directory is required');
+      }
+      const v = boolVal(body.instructors_can_see_directory) ? '1' : '0';
+      await run(env,
+        `INSERT INTO settings (key, value) VALUES ('instructors_can_see_directory', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`, v);
+      return respond([200, { instructors_can_see_directory: v === '1' }]);
+    }
+    if (method === 'GET' && path === '/api/admin/dashboard') {
+      requireRole(user, 'admin');
+      return respond(await handleDashboard(env));
+    }
+
+    // ---- classes
+    if (method === 'GET' && path === '/api/classes') {
+      return respond(await handleListClasses(env, user, url));
+    }
+    if (method === 'POST' && path === '/api/classes') {
+      return respond(await handleCreateClass(env, user, body));
+    }
+    if (method === 'PATCH' && seg[0] === 'api' && seg[1] === 'classes'
+        && idAt(2) && seg.length === 3) {
+      return respond(await handlePatchClass(env, user, idAt(2), body));
+    }
+    if (method === 'GET' && seg[0] === 'api' && seg[1] === 'classes'
+        && idAt(2) && seg[3] === 'enrollments' && seg.length === 4) {
+      return respond(await handleListEnrollments(env, user, idAt(2)));
+    }
+    if (method === 'POST' && seg[0] === 'api' && seg[1] === 'classes'
+        && idAt(2) && seg[3] === 'enrollments' && seg.length === 4) {
+      return respond(await handleManualEnrollment(env, user, idAt(2), body));
+    }
+    if (method === 'POST' && seg[0] === 'api' && seg[1] === 'classes'
+        && idAt(2) && seg[3] === 'issue-certificates' && seg.length === 4) {
+      return respond(await handleIssueClassCertificates(env, user, idAt(2), body));
+    }
+
+    // ---- jobs
+    if (method === 'GET' && path === '/api/jobs') {
+      return respond(await handleListJobs(env, user));
+    }
+    if (method === 'POST' && path === '/api/admin/jobs') {
+      requireRole(user, 'admin');
+      const fields = validateJobFields(body, false);
+      if (fields.certificate_type_id) await getType(env, fields.certificate_type_id);
+      const ts = nowIso();
+      const res = await run(env,
+        `INSERT INTO jobs (title, certificate_type_id, starts_at, location, pay_note,
+                           description, status, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        fields.title, fields.certificate_type_id || null, fields.starts_at || null,
+        fields.location || null, fields.pay_note || null, fields.description || null,
+        fields.status || 'open', user.id, ts, ts);
+      const row = await one(env, `${JOB_SELECT} WHERE j.id = ?`, lastIdOf(res));
+      return respond([201, { item: jobShape(row) }]);
+    }
+    if (method === 'PATCH' && seg[0] === 'api' && seg[1] === 'admin'
+        && seg[2] === 'jobs' && idAt(3) && seg.length === 4) {
+      requireRole(user, 'admin');
+      const existing = await one(env, 'SELECT * FROM jobs WHERE id = ?', idAt(3));
+      if (!existing) fail(404, 'Job not found');
+      const fields = validateJobFields(body, true);
+      if (fields.certificate_type_id) await getType(env, fields.certificate_type_id);
+      const keys = Object.keys(fields);
+      if (keys.length === 0) fail(400, 'Nothing to update');
+      await run(env,
+        `UPDATE jobs SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = ?
+          WHERE id = ?`,
+        ...keys.map((k) => fields[k]), nowIso(), idAt(3));
+      const row = await one(env, `${JOB_SELECT} WHERE j.id = ?`, idAt(3));
+      return respond([200, { item: jobShape(row) }]);
+    }
+    if (method === 'POST' && seg[0] === 'api' && seg[1] === 'jobs'
+        && idAt(2) && seg[3] === 'apply' && seg.length === 4) {
+      return respond(await handleApplyJob(env, user, idAt(2), body));
+    }
+    if (method === 'GET' && seg[0] === 'api' && seg[1] === 'admin'
+        && seg[2] === 'jobs' && idAt(3) && seg[4] === 'applications'
+        && seg.length === 5) {
+      requireRole(user, 'admin');
+      const job = await one(env, 'SELECT id FROM jobs WHERE id = ?', idAt(3));
+      if (!job) fail(404, 'Job not found');
+      const rows = await all(env,
+        `SELECT a.id, a.instructor_id, u.name AS instructor_name, u.phone,
+                a.note, a.status, a.created_at
+           FROM job_applications a JOIN users u ON u.id = a.instructor_id
+          WHERE a.job_id = ? ORDER BY a.created_at`, idAt(3));
+      return respond([200, { items: rows }]);
+    }
+    if (method === 'POST' && seg[0] === 'api' && seg[1] === 'admin'
+        && seg[2] === 'jobs' && idAt(3) && seg[4] === 'assign' && seg.length === 5) {
+      requireRole(user, 'admin');
+      return respond(await handleAssignJob(env, idAt(3), body));
+    }
+
+    // ---- email outbox
+    if (method === 'GET' && path === '/api/admin/emails') {
+      requireRole(user, 'admin');
+      return respond(await handleListEmails(env, url));
+    }
+    if (method === 'POST' && path === '/api/admin/emails/process') {
+      requireRole(user, 'admin');
+      return respond(await handleProcessEmails(env));
+    }
+
+    fail(404, 'Not found');
+  } catch (err) {
+    if (err instanceof ApiError) {
+      return jsonResponse(err.status, { error: err.message }, cors);
+    }
+    console.error(err);
+    return jsonResponse(500, { error: 'Internal server error' }, cors);
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    return handleRequest(request, env);
+  },
+};

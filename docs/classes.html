@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Upcoming Classes — First LifeSavers</title>
+  <meta name="description" content="Upcoming CPR, AED, First Aid and BLS classes from First LifeSavers. Reserve your seat online.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23D3213A'/%3E%3Cpath d='M13 6h6v7h7v6h-7v7h-6v-7H6v-6h7z' fill='white'/%3E%3C/svg%3E">
+</head>
+<body>
+  <!-- Public classes page: no login needed. Relative paths only (subfolder-safe). -->
+  <header class="site-header">
+    <div class="bar">
+      <a class="wordmark" href="classes.html" aria-label="First LifeSavers classes">
+        <span class="mark" aria-hidden="true">
+          <svg width="30" height="30" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#D3213A"/><path d="M13 6h6v7h7v6h-7v7h-6v-7H6v-6h7z" fill="#fff"/></svg>
+        </span>
+        First LifeSavers
+      </a>
+      <nav class="main-nav" aria-label="Portal">
+        <a href="index.html#/login?as=student" class="active">See my certificates</a>
+        <a href="index.html#/login">Instructor / admin log in</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page">
+    <section class="hero">
+      <h1>Upcoming classes</h1>
+      <p>CPR, AED, First Aid and BLS training. Pick a class below and reserve your seat — you'll get a confirmation by email.</p>
+    </section>
+    <div id="classes-root" aria-live="polite">
+      <div class="spinner" role="status" aria-label="Loading classes"></div>
+      <p class="loading-text">Loading classes…</p>
+    </div>
+  </main>
+
+  <footer class="site-footer">First LifeSavers — CPR / AED / First Aid / BLS training.</footer>
+
+  <script src="config.js"></script>
+  <script src="classes.js"></script>
+</body>
+</html>

@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Certificate sample — First LifeSavers</title>
+  <meta name="description" content="Preview of the First LifeSavers certificate design with sample data.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23D3213A'/%3E%3Cpath d='M13 6h6v7h7v6h-7v7h-6v-7H6v-6h7z' fill='white'/%3E%3C/svg%3E">
+</head>
+<body>
+  <!-- Standalone preview of the certificate design with DEMO data.
+       This markup intentionally mirrors certificateHtml() in app.js and uses
+       the same styles.css classes, so the sample is the real design. -->
+  <header class="site-header no-print">
+    <div class="bar">
+      <a class="wordmark" href="index.html#/dashboard">
+        <span class="mark" aria-hidden="true">
+          <svg width="30" height="30" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#D3213A"/><path d="M13 6h6v7h7v6h-7v7h-6v-7H6v-6h7z" fill="#fff"/></svg>
+        </span>
+        First LifeSavers <span class="portal-tag">Portal</span>
+      </a>
+      <nav class="main-nav" aria-label="Portal">
+        <a href="index.html#/login?as=student">See my certificates</a>
+        <a href="classes.html">Classes</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page">
+    <div class="toolbar no-print">
+      <div>
+        <h1 style="margin:0">Certificate design sample</h1>
+        <p class="muted small" style="margin:.25rem 0 0">Demo data only — this is exactly how a real issued certificate prints.</p>
+      </div>
+      <span class="spacer"></span>
+      <button type="button" class="btn" onclick="window.print()">Print / save PDF</button>
+    </div>
+
+    <div class="certificate-sheet"><div class="certificate-inner">
+      <img class="cert-logo" src="assets/logo.svg" alt="First LifeSavers">
+      <div class="cert-rule"><span></span><span class="cert-rule-diamond"></span><span></span></div>
+      <h2 class="cert-title">Certificate of Completion</h2>
+      <p class="cert-presented">This is to certify that</p>
+      <div class="cert-name">Yaakov Cohen</div>
+      <p class="cert-presented">has successfully completed the requirements for</p>
+      <div class="cert-type">CPR/AED</div>
+      <p class="cert-org">through <strong>AHA</strong></p>
+      <div class="certificate-details">
+        <div><div class="label">Issue date</div><div class="value">Dec 28, 2026</div></div>
+        <div><div class="label">Expiration date</div><div class="value">Dec 28, 2028</div></div>
+        <div><div class="label">Instructor</div><div class="value">Abe (sample instructor)</div></div>
+        <div><div class="label">Certificate no.</div><div class="value">FL-2026-000123</div></div>
+      </div>
+      <div class="cert-bottom">
+        <div class="cert-signature">
+          <div class="cert-signature-name">Abe</div>
+          <div class="cert-signature-line"></div>
+          <div class="cert-signature-label">Instructor signature</div>
+        </div>
+        <div class="cert-seal-wrap">
+          <svg class="cert-seal" viewBox="0 0 120 120" role="img" aria-label="First LifeSavers seal">
+            <defs><path id="seal-circle" d="M60,60 m-44,0 a44,44 0 1,1 88,0 a44,44 0 1,1 -88,0"/></defs>
+            <circle cx="60" cy="60" r="58" fill="#182945"/>
+            <circle cx="60" cy="60" r="52" fill="none" stroke="#D3213A" stroke-width="2"/>
+            <circle cx="60" cy="60" r="34" fill="#ffffff"/>
+            <text font-size="10.5" font-weight="700" letter-spacing="2.5" fill="#ffffff">
+              <textPath href="#seal-circle">FIRST LIFESAVERS • CERTIFIED • </textPath></text>
+            <path d="M60 82 C48 70 42 63 42 55 C42 48 47 44 53 44 C57 44 60 47 60 50 C60 47 63 44 67 44 C73 44 78 48 78 55 C78 63 72 70 60 82 Z" fill="#D3213A"/>
+            <path d="M57 52 h6 v5 h5 v6 h-5 v5 h-6 v-5 h-5 v-6 h5 Z" fill="#ffffff"/>
+          </svg>
+        </div>
+        <div class="cert-verify-box">
+          <div class="cert-verify-title">Verify this certificate</div>
+          <p>Serial <strong>FL-2026-000123</strong><br>
+          at firstlifesavers.com/portal<br>(Verify a certificate)</p>
+        </div>
+      </div>
+    </div></div>
+
+    <p class="muted small no-print" style="text-align:center">
+      Tip: in the print dialog choose Landscape and “Background graphics” for the full design.
+    </p>
+  </main>
+
+  <footer class="site-footer no-print">First LifeSavers — CPR / AED / First Aid / BLS training.</footer>
+</body>
+</html>
