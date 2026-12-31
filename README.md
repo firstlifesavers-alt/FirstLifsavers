@@ -48,7 +48,24 @@ The portal lives in its own folder and talks to its own backend.
   @mentions with autocomplete (your own @name is highlighted), @all,
   auto-linked URLs, in-app notifications with a bell/badge for mentions,
   @all and announcements, and admin announcements pinned at the top of
-  the chat. Polls every few seconds; still free-tier only (D1 tables).
+  the chat. Images can be attached to messages (including announcements;
+  announcements themselves are admin-only), with an optional caption;
+  photos are resized in the browser and stored chunked in D1, served only
+  to chat-eligible instructors/admin. Polls every few seconds; still
+  free-tier only (D1 tables).
+- **Profile pictures:** instructors (and admin) upload a picture from
+  Account, with a privacy choice — Private (only themselves + admin),
+  Instructors only (other approved instructors in chat/directory; the
+  default), or Public (also on the published public instructors page).
+  Everywhere else an initials avatar shows. Clicking your profile at the
+  top opens Account. Admin can remove an instructor's picture.
+- **Multiple organizations + included qualifications:** one instructor can
+  teach for several organizations (e.g. BLS under the AHA and First Aid
+  under the Red Cross); qualifications are grouped by organization.
+  Admin → Organizations sets included-qualification rules per organization
+  ("qualifying for X also qualifies for Y") — seeded: AHA BLS → Heartsaver,
+  so a BLS-qualified AHA instructor can issue Heartsaver certificates and
+  shows "Heartsaver (included with BLS)" with no separate qualification.
 - **Email:** certificate issued, instructor approved, class join, job assigned,
   student claim link, token requests — all queued in an email outbox and sent
   via Resend when configured. Without email configured, everything still works

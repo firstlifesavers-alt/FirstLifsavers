@@ -213,6 +213,10 @@ function genderSelectHtml(name, selected) {
     { value: "female", label: "Female" },
   ], selected || "", "Select…") + "</select>";
 }
+function qualSummaryLabel(q) {
+  return q.type_name + (q.organization ? " · " + q.organization : "") +
+    (q.implied ? " (included with " + q.included_with + ")" : "");
+}
 function genderLabel(gender) {
   return gender === "male" ? "Male" : gender === "female" ? "Female" : "Not set";
 }
@@ -261,6 +265,7 @@ const ICON_PATHS = {
   smile: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM8.5 14a4.5 4.5 0 0 0 7 0M9 9h.01M15 9h.01",
   megaphone: "M3 11v3l4 1 2 5h2l-1.8-5.2L21 18V5L7 10H3zM21 9a4 4 0 0 1 0 5",
   send: "M22 2 11 13M22 2l-7 20-4-9-9-4z",
+  image: "M19 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2Zm0 16H5V5h14v14ZM8.5 11l2.5 3 3.5-4.5L19 15H5l3.5-4Z",
   edit: "M17 3a2.8 2.8 0 1 1 4 4L8 20l-5 1 1-5z",
   trash: "M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14M10 11v6M14 11v6",
 };
@@ -274,6 +279,59 @@ function initials(name) {
   const parts = String(name || "?").trim().split(/\s+/);
   return ((parts[0] || "?")[0] + (parts.length > 1 ? parts[parts.length - 1][0] : ""))
     .toUpperCase();
+}
+
+/**
+ * Profile picture with initials fallback. person: {id, name, has_avatar,
+ * avatar_version} — has_avatar is only true when the API says this viewer
+ * may see the picture, so private pictures simply render as initials.
+ */
+function avatarHtml(person, cls) {
+  const attrs = person && person.has_avatar && person.id
+    ? ' data-avatar-user="' + esc(person.id) + '"' +
+      ' data-avatar-version="' + esc(person.avatar_version || "") + '"'
+    : "";
+  return '<span class="avatar ' + esc(cls || "") + '"' + attrs +
+    ' aria-hidden="true">' + esc(initials(person && person.name)) + "</span>";
+}
+
+const avatarUrlCache = new Map(); // "userId@version" -> Promise<objectURL|null>
+function clearAvatarCache(userId) {
+  [...avatarUrlCache.keys()].forEach(function (key) {
+    if (key.startsWith(userId + "@")) avatarUrlCache.delete(key);
+  });
+}
+function fetchAvatarUrl(userId, version) {
+  const key = userId + "@" + (version || "");
+  if (!avatarUrlCache.has(key)) {
+    avatarUrlCache.set(key, (async function () {
+      try {
+        const headers = {};
+        if (state.token) headers.Authorization = "Bearer " + state.token;
+        const res = await fetch(API_BASE + "/api/users/" +
+          encodeURIComponent(userId) + "/avatar?v=" +
+          encodeURIComponent(version || ""), { headers: headers });
+        if (!res.ok) return null;
+        return URL.createObjectURL(await res.blob());
+      } catch (e) {
+        return null;
+      }
+    })());
+  }
+  return avatarUrlCache.get(key);
+}
+/** Replace initials with the real picture wherever the API allowed it. */
+function hydrateAvatars(root) {
+  (root || document).querySelectorAll(
+    "[data-avatar-user]:not([data-avatar-loaded])").forEach(function (el) {
+    el.dataset.avatarLoaded = "1";
+    fetchAvatarUrl(el.dataset.avatarUser, el.dataset.avatarVersion)
+      .then(function (url) {
+        if (!url || !document.body.contains(el)) return;
+        el.innerHTML = '<img class="avatar-img" src="' + url + '" alt="">';
+        el.classList.add("has-picture");
+      });
+  });
 }
 
 function loadingHtml() {
@@ -478,9 +536,13 @@ function brandHtml(href) {
 }
 
 function userCardHtml(user) {
-  return '<div class="user-card"><span class="avatar" aria-hidden="true">' +
-    esc(initials(user.name)) + '</span><span class="user-meta"><strong>' +
-    esc(user.name) + "</strong><span>" + esc(user.role) + "</span></span>" +
+  // Clicking the profile (picture + name) opens the Account page.
+  return '<div class="user-card">' +
+    '<a class="profile-link" href="#/account" aria-label="Open your account" ' +
+      'title="Open your account">' +
+      avatarHtml(user) +
+      '<span class="user-meta"><strong>' + esc(user.name) + "</strong><span>" +
+      esc(user.role) + "</span></span></a>" +
     '<button type="button" class="icon-btn logout-btn" aria-label="Log out" title="Log out">' +
     icon("logout") + "</button></div>";
 }
@@ -548,7 +610,9 @@ function renderShell(currentPath) {
             'aria-label="Chat notifications" title="Chat notifications">' +
             icon("bell") + '<span class="nav-badge" data-chat-badge hidden></span></a>'
           : "") +
-        '<span class="avatar" aria-hidden="true">' + esc(initials(user.name)) + "</span>" +
+        '<a class="profile-link profile-link-top" href="#/account" ' +
+          'aria-label="Open your account" title="Open your account">' +
+          avatarHtml(user) + "</a>" +
         '<button type="button" class="icon-btn logout-btn" aria-label="Log out" title="Log out">' +
           icon("logout") + "</button>" +
       "</div>" +
@@ -610,6 +674,7 @@ function renderShell(currentPath) {
   });
   setChatBadge(state.chatUnread || 0);
   refreshChatBadge();
+  hydrateAvatars(app);
 }
 
 /* Portal home helpers: greeting banner + quick-action cards. */
@@ -619,6 +684,14 @@ function portalHero(title, subtitle) {
     (subtitle ? "<p>" + esc(subtitle) + "</p>" : "") +
     '</div><img class="portal-hero-mark" src="assets/favicon.svg" alt="" ' +
     'width="72" height="72"></section>';
+}
+function avatarPromptHtml() {
+  if (!state.user || state.user.role === "student" || state.user.has_avatar) {
+    return "";
+  }
+  return '<div class="alert info">Add a profile picture so other instructors ' +
+    'recognize you in chat. <a href="#/account">Upload it in Account</a> — ' +
+    "you choose who can see it (private, instructors only, or public).</div>";
 }
 function quickActionsHtml(actions) {
   return '<nav class="quick-actions" aria-label="Quick actions">' +
@@ -637,6 +710,7 @@ function setView(html) {
     ? '<div class="alert success" role="status">' + esc(flashMsg) + "</div>" : "";
   flashMsg = null;
   view.innerHTML = flashHtml + html;
+  hydrateAvatars(view);
 }
 function setLoading() { setView(loadingHtml()); }
 function setError(err) {
@@ -888,10 +962,162 @@ function viewSetup() {
   });
 }
 
+
+/* --------------------------- Profile picture ----------------------------- */
+
+const AVATAR_PRIVACY_OPTIONS = [
+  { value: "private", label: "Private",
+    desc: "Only you (and admin) can see it. Everyone else sees your initials." },
+  { value: "instructors", label: "Instructors only",
+    desc: "Other approved instructors can see it in chat and the directory. " +
+      "It is not on the public page." },
+  { value: "public", label: "Public",
+    desc: "Instructors can see it, and it also shows on the published " +
+      "public instructors page." },
+];
+
+/** Resize/crop to a 512x512 JPEG in the browser so uploads stay small. */
+async function resizeProfilePicture(file) {
+  const bitmap = await createImageBitmap(file);
+  const size = 512;
+  const canvas = document.createElement("canvas");
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, size, size);
+  const scale = Math.max(size / bitmap.width, size / bitmap.height);
+  const w = bitmap.width * scale;
+  const h = bitmap.height * scale;
+  ctx.drawImage(bitmap, (size - w) / 2, (size - h) / 2, w, h);
+  if (bitmap.close) bitmap.close();
+  const blob = await new Promise(function (resolve) {
+    canvas.toBlob(resolve, "image/jpeg", 0.85);
+  });
+  if (!blob) throw new Error("Could not process that picture.");
+  return new File([blob], "profile.jpg", { type: "image/jpeg" });
+}
+
+function profilePictureCardHtml(u) {
+  const privacy = u.avatar_privacy || "instructors";
+  return '<section class="card profile-picture-card">' +
+    "<h2>Profile picture</h2>" +
+    '<div class="profile-picture-row">' +
+      '<span id="account-avatar-preview">' + avatarHtml(u, "avatar-lg") + "</span>" +
+      '<div class="profile-picture-controls">' +
+        '<label class="btn secondary profile-upload-label" for="profile-picture-file">' +
+          (u.has_avatar ? "Replace picture" : "Upload picture") + "</label>" +
+        '<input type="file" id="profile-picture-file" class="visually-hidden" ' +
+          'accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp">' +
+        '<button type="button" class="btn" id="profile-picture-upload" disabled>' +
+          "Save picture</button>" +
+        (u.has_avatar
+          ? '<button type="button" class="btn danger-ghost" ' +
+            'id="profile-picture-remove">Remove picture</button>'
+          : "") +
+        '<p class="hint muted small">JPG, PNG or WebP. It is resized to a ' +
+          "small square before uploading.</p>" +
+        '<div class="alert" id="profile-picture-alert" role="alert"></div>' +
+      "</div>" +
+    "</div>" +
+    "<h3>Who can see my picture?</h3>" +
+    '<div class="privacy-options" role="radiogroup" aria-label="Profile picture privacy">' +
+      AVATAR_PRIVACY_OPTIONS.map(function (opt) {
+        return '<label class="privacy-option">' +
+          '<input type="radio" name="avatar-privacy" value="' + opt.value + '"' +
+            (privacy === opt.value ? " checked" : "") + ">" +
+          "<span><strong>" + esc(opt.label) + "</strong>" +
+          '<span class="muted small">' + esc(opt.desc) + "</span></span></label>";
+      }).join("") +
+    "</div>" +
+    '<p class="hint muted small">New pictures start as “Instructors only” ' +
+      "unless you choose otherwise. Changes take effect immediately.</p>" +
+  "</section>";
+}
+
+function wireProfilePictureCard() {
+  const fileInput = document.getElementById("profile-picture-file");
+  if (!fileInput) return;
+  const uploadBtn = document.getElementById("profile-picture-upload");
+  const preview = document.getElementById("account-avatar-preview");
+  const alertBox = document.getElementById("profile-picture-alert");
+  let chosenFile = null;
+
+  fileInput.addEventListener("change", function () {
+    chosenFile = fileInput.files && fileInput.files[0];
+    uploadBtn.disabled = !chosenFile;
+    if (chosenFile) {
+      const url = URL.createObjectURL(chosenFile);
+      preview.innerHTML = '<span class="avatar avatar-lg has-picture">' +
+        '<img class="avatar-img" src="' + url + '" alt=""></span>';
+    }
+  });
+
+  uploadBtn.addEventListener("click", async function () {
+    if (!chosenFile) return;
+    uploadBtn.disabled = true;
+    uploadBtn.textContent = "Uploading…";
+    try {
+      let file = chosenFile;
+      try {
+        file = await resizeProfilePicture(chosenFile);
+      } catch (e) {
+        if (chosenFile.size > 2 * 1024 * 1024) {
+          throw new Error("That picture is too large (over 2MB) and " +
+            "could not be resized. Please choose a smaller picture.");
+        }
+      }
+      const selected = document.querySelector(
+        'input[name="avatar-privacy"]:checked');
+      const form = new FormData();
+      form.set("picture", file);
+      if (selected) form.set("privacy", selected.value);
+      const res = await api("/api/auth/profile-picture",
+        { method: "POST", formData: form });
+      clearAvatarCache(state.user.id);
+      saveUser(res.user);
+      flash("Profile picture saved.");
+      route();
+    } catch (err) {
+      showAlert(alertBox, "error", err.message || "Upload failed.");
+      uploadBtn.disabled = false;
+      uploadBtn.textContent = "Save picture";
+    }
+  });
+
+  const removeBtn = document.getElementById("profile-picture-remove");
+  if (removeBtn) {
+    removeBtn.addEventListener("click", function () {
+      if (!confirmAction("Remove your profile picture?")) return;
+      actAndRefresh(async function () {
+        const res = await api("/api/auth/profile-picture", { method: "DELETE" });
+        clearAvatarCache(state.user.id);
+        saveUser(res.user);
+      }, "Profile picture removed.");
+    });
+  }
+
+  document.querySelectorAll('input[name="avatar-privacy"]').forEach(function (radio) {
+    radio.addEventListener("change", async function () {
+      try {
+        const res = await api("/api/auth/profile", {
+          method: "PATCH", body: { avatar_privacy: radio.value },
+        });
+        clearAvatarCache(state.user.id);
+        saveUser(res.user);
+        showAlert(alertBox, "success", "Privacy saved — it takes effect immediately.");
+      } catch (err) {
+        showAlert(alertBox, "error", err.message || "Could not save privacy.");
+      }
+    });
+  });
+}
+
 function viewAccount() {
   const u = state.user;
   const isInstructorUser = u.role === "instructor" || u.role === "admin";
   setView(pageHead(state.user.role === "student" ? "Change password" : "Account") +
+    (isInstructorUser ? profilePictureCardHtml(u) : "") +
     '<div class="grid cols-2">' +
     '<section class="card"><h2>Your details</h2>' +
       (isInstructorUser && !u.gender
@@ -930,6 +1156,7 @@ function viewAccount() {
     form.reset();
     return "Password changed.";
   });
+  wireProfilePictureCard();
 }
 
 /** Public certificate verification by serial (linked from printed certs). */
@@ -1051,6 +1278,7 @@ async function viewAdminDashboard(seq) {
   setView(portalHero("Welcome back, " + state.user.name,
       "Admin and instructor in one account — teach, issue certificates " +
       "(all types, no tokens), and run the portal from here.") +
+    avatarPromptHtml() +
     quickActionsHtml([
       { href: "#/issue", label: "Issue certificate", desc: "Create a certificate for a student", icon: "award" },
       { href: "#/students", label: "My students", desc: "Students, notes and certificates", icon: "users" },
@@ -1092,6 +1320,7 @@ async function viewInstructorDashboard(seq) {
   setView(portalHero("Welcome back, " + state.user.name,
       "Your teaching portal — issue certificates, manage students and " +
       "classes, and stay ahead of expirations.") +
+    avatarPromptHtml() +
     quickActionsHtml([
       { href: "#/issue", label: "Issue certificate", desc: "Create a certificate for a student", icon: "award" },
       { href: "#/students", label: "My students", desc: "Students, notes and certificates", icon: "users" },
@@ -1160,7 +1389,7 @@ async function viewAdminInstructors(params, query, seq) {
 
   const rows = instructors.map(function (ins) {
     const quals = (ins.qualifications || []).map(function (q) {
-      return esc(q.type_name) + " (" + esc(q.organization || "—") + ", " + esc(q.status) + ")";
+      return esc(qualSummaryLabel(q)) + " (" + esc(q.status) + ")";
     }).join("<br>") || '<span class="muted">None</span>';
     const actions = [];
     const isSelf = state.user && ins.id === state.user.id;
@@ -1187,15 +1416,25 @@ async function viewAdminInstructors(params, query, seq) {
     }
     actions.push('<button type="button" class="btn small ghost" data-ins-tokens="' + esc(ins.id) +
       '" data-ins-name="' + esc(ins.name) + '">Grant tokens</button>');
+    if (ins.has_avatar) {
+      actions.push('<button type="button" class="btn small danger-ghost" ' +
+        'data-ins-remove-pic="' + esc(ins.id) + '" data-ins-name="' +
+        esc(ins.name) + '">Remove picture</button>');
+    }
     actions.push('<button type="button" class="btn small ghost" data-ins-edit="' + esc(ins.id) +
       '" data-ins-name="' + esc(ins.name) + '" data-ins-phone="' + esc(ins.phone || "") +
       '" data-ins-gender="' + esc(ins.gender || "") + '">Edit</button>');
     return "<tr>" +
-      "<td><strong>" + esc(ins.name) + "</strong>" +
+      '<td><div class="instructor-cell">' + avatarHtml(ins, "avatar-sm") +
+        "<div><strong>" + esc(ins.name) + "</strong>" +
         (ins.role === "admin" ? ' <span class="badge navy">Admin</span>' : "") +
         "<br><span class=\"muted small\">" +
         esc(ins.email) + (ins.phone ? "<br>" + esc(ins.phone) : "") +
-        "<br>" + esc(genderLabel(ins.gender)) + "</span></td>" +
+        "<br>" + esc(genderLabel(ins.gender)) +
+        (ins.has_avatar
+          ? "<br>Picture: " + esc(ins.avatar_privacy || "instructors")
+          : "") +
+        "</span></div></div></td>" +
       "<td>" + statusBadge(ins.status) + "</td>" +
       '<td class="small">' + quals + "</td>" +
       "<td>" +
@@ -1328,6 +1567,18 @@ async function viewAdminInstructors(params, query, seq) {
           encodeURIComponent(btn.getAttribute("data-ins-demote")) + "/demote",
           { method: "POST", body: {} });
       }, "Admin removed from " + btn.dataset.insName + ".");
+    });
+  });
+  view.querySelectorAll("[data-ins-remove-pic]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      if (!confirmAction("Remove " + btn.dataset.insName +
+          "'s profile picture? They can upload a new one.")) return;
+      actAndRefresh(async function () {
+        await api("/api/admin/instructors/" +
+          encodeURIComponent(btn.getAttribute("data-ins-remove-pic")) +
+          "/profile-picture", { method: "DELETE" });
+        clearAvatarCache(btn.getAttribute("data-ins-remove-pic"));
+      }, "Profile picture removed.");
     });
   });
   view.querySelectorAll("[data-ins-public]").forEach(function (box) {
@@ -1479,7 +1730,9 @@ async function viewAdminQualifications(params, query, seq) {
     '<section class="card"><h2>Assign what an instructor can teach</h2>' +
       '<p class="muted small">Creates an approved qualification immediately, no proof needed. ' +
       "Pick the organization first — the certificate list only shows what that " +
-      "organization can give.</p>" +
+      "organization can give. An instructor can teach for multiple organizations: " +
+      "assign one qualification per organization/certificate (for example BLS " +
+      "under the AHA and First Aid under the Red Cross).</p>" +
       '<form id="assign-qual-form" novalidate><div class="alert" role="alert"></div>' +
       '<div class="form-grid">' +
         fieldHtml("Instructor *",
@@ -1558,6 +1811,19 @@ async function viewAdminOrganizations(params, query, seq) {
         (type.active ? "" : ' <span class="muted small">(inactive)</span>') +
         "</label>";
     }).join("");
+    const orgTypes = (org.certificate_types || []).filter(function (x) { return x.active; });
+    const ruleRows = (org.implications || []).map(function (rule, idx) {
+      return '<div class="list-item"><div class="main"><strong>' +
+        esc(rule.from_name) + " → " + esc(rule.to_name) + "</strong>" +
+        '<p class="muted small">Qualifying for ' + esc(rule.from_name) +
+        " under " + esc(org.display_name) + " also qualifies for " +
+        esc(rule.to_name) + ".</p></div>" +
+        '<button type="button" class="btn small danger-ghost" data-rule-remove="' +
+        esc(org.id) + '" data-rule-index="' + idx + '">Remove rule</button></div>';
+    }).join("");
+    const typeOptions = orgTypes.map(function (x) {
+      return { value: x.id, label: x.name };
+    });
     return '<section class="card"><h2>' + esc(org.display_name) +
       (org.short_name && org.name !== org.short_name
         ? ' <span class="muted small">' + esc(org.name) + "</span>" : "") +
@@ -1571,7 +1837,23 @@ async function viewAdminOrganizations(params, query, seq) {
       '<button type="button" class="btn small ghost" data-org-toggle="' + esc(org.id) +
         '" data-org-active="' + (org.active ? "1" : "0") + '">' +
         (org.active ? "Deactivate" : "Reactivate") + "</button>" +
-      "</div></section>";
+      "</div>" +
+      '<h3 style="margin-top:1.2rem">Included qualifications</h3>' +
+      '<p class="muted small">Rules like “BLS also qualifies for Heartsaver”: ' +
+      "an instructor qualified for the first certificate under " +
+      esc(org.display_name) + " can also teach and issue the second, with no " +
+      "separate qualification needed.</p>" +
+      (ruleRows || '<p class="muted small">No rules yet for this organization.</p>') +
+      '<form class="form-grid" data-rule-form="' + esc(org.id) + '" novalidate>' +
+        fieldHtml("Qualifying for…",
+          '<select name="from_certificate_type_id" required>' +
+          optionsHtml(typeOptions, "", "Choose certificate…") + "</select>") +
+        fieldHtml("…also qualifies for",
+          '<select name="to_certificate_type_id" required>' +
+          optionsHtml(typeOptions, "", "Choose certificate…") + "</select>") +
+        '<div class="field"><label>&nbsp;</label>' +
+        '<button type="submit" class="btn small secondary">Add rule</button></div>' +
+      "</form></section>";
   }).join("");
 
   setView(pageHead("Organizations") +
@@ -1580,7 +1862,10 @@ async function viewAdminOrganizations(params, query, seq) {
     "under — for example the AHA or the Red Cross. Select which certificates " +
     "each organization can give. When you assign what an instructor can teach, " +
     "the certificate dropdown only shows that organization's certificates " +
-    "(for example BLS under the AHA, First Aid under the Red Cross).</p></section>" +
+    "(for example BLS under the AHA, First Aid under the Red Cross). " +
+    "One instructor can teach for multiple organizations. Under each " +
+    "organization you can also set included qualifications — for example, " +
+    "BLS under the AHA also qualifies an instructor for Heartsaver.</p></section>" +
     '<section class="card"><h2>Add organization</h2>' +
       '<form id="add-org-form" novalidate><div class="alert" role="alert"></div>' +
       '<div class="form-grid">' +
@@ -1607,6 +1892,66 @@ async function viewAdminOrganizations(params, query, seq) {
         await api("/api/admin/organizations/" + encodeURIComponent(orgId),
           { method: "PATCH", body: { certificate_type_ids: ids } });
       }, "Certificates saved for this organization.");
+    });
+  });
+  function saveImplications(orgId, rules, message) {
+    return actAndRefresh(async function () {
+      await api("/api/admin/organizations/" + encodeURIComponent(orgId),
+        { method: "PATCH", body: { implications: rules } });
+    }, message);
+  }
+  view.querySelectorAll("[data-rule-form]").forEach(function (form) {
+    form.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      const orgId = form.getAttribute("data-rule-form");
+      const org = organizations.find(function (o) {
+        return String(o.id) === String(orgId);
+      });
+      const data = collect(form);
+      const fromId = Number(data.from_certificate_type_id);
+      const toId = Number(data.to_certificate_type_id);
+      if (!fromId || !toId) { window.alert("Choose both certificates."); return; }
+      if (fromId === toId) {
+        window.alert("A certificate cannot imply itself.");
+        return;
+      }
+      const rules = (org.implications || []).map(function (r) {
+        return {
+          from_certificate_type_id: r.from_certificate_type_id,
+          to_certificate_type_id: r.to_certificate_type_id,
+        };
+      });
+      if (rules.some(function (r) {
+        return r.from_certificate_type_id === fromId &&
+          r.to_certificate_type_id === toId;
+      })) {
+        window.alert("That rule already exists.");
+        return;
+      }
+      rules.push({
+        from_certificate_type_id: fromId, to_certificate_type_id: toId,
+      });
+      saveImplications(orgId, rules, "Rule added.");
+    });
+  });
+  view.querySelectorAll("[data-rule-remove]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      const orgId = btn.getAttribute("data-rule-remove");
+      const org = organizations.find(function (o) {
+        return String(o.id) === String(orgId);
+      });
+      const rules = (org.implications || [])
+        .filter(function (r, idx) {
+          return idx !== Number(btn.dataset.ruleIndex);
+        })
+        .map(function (r) {
+          return {
+            from_certificate_type_id: r.from_certificate_type_id,
+            to_certificate_type_id: r.to_certificate_type_id,
+          };
+        });
+      if (!confirmAction("Remove this included-qualification rule?")) return;
+      saveImplications(orgId, rules, "Rule removed.");
     });
   });
   view.querySelectorAll("[data-org-toggle]").forEach(function (btn) {
@@ -1758,30 +2103,62 @@ async function viewMyQualifications(params, query, seq) {
   ]);
   if (!stillCurrent(seq)) return;
   const quals = results[0].items || [];
+  const impliedQuals = results[0].implied_items || [];
   const organizations = results[1].items || [];
 
-  const rows = quals.map(function (q) {
-    const days = daysUntil(q.expiry_date);
-    const expiryNote = q.status === "approved" && days !== null && days < 0
-      ? ' <span class="badge red">Expired</span>'
-      : q.status === "approved" && days !== null && days <= 90
-        ? ' <span class="badge amber">Expires in ' + esc(days) + "d</span>" : "";
-    return "<tr><td><strong>" + esc(q.type_name) + "</strong></td>" +
-      "<td>" + esc(q.organization || "—") + "</td>" +
-      "<td>" + esc(fmtDate(q.expiry_date)) + expiryNote + "</td>" +
-      "<td>" + statusBadge(q.status) +
-        (q.admin_note ? '<br><span class="muted small">' + esc(q.admin_note) + "</span>" : "") + "</td>" +
-      "<td>" + esc(fmtDate(q.created_at)) + "</td></tr>";
+  // Group by organization: one instructor can teach for several
+  // organizations (e.g. BLS under the AHA and First Aid under Red Cross).
+  const byOrg = new Map();
+  quals.forEach(function (q) {
+    const org = q.organization || "Other";
+    if (!byOrg.has(org)) byOrg.set(org, []);
+    byOrg.get(org).push(q);
+  });
+  impliedQuals.forEach(function (q) {
+    const org = q.organization || "Other";
+    if (!byOrg.has(org)) byOrg.set(org, []);
+    byOrg.get(org).push(q);
+  });
+  const groupedHtml = [...byOrg.entries()].map(function (entry) {
+    const org = entry[0];
+    const rows = entry[1].map(function (q) {
+      if (q.implied) {
+        return "<tr><td><strong>" + esc(q.type_name) + "</strong> " +
+          '<span class="badge navy">Included with ' + esc(q.included_with) +
+          "</span></td>" +
+          "<td>—</td>" +
+          "<td>" + statusBadge("approved") +
+          '<br><span class="muted small">No separate proof ' +
+          "needed.</span></td>" +
+          "<td>—</td></tr>";
+      }
+      const days = daysUntil(q.expiry_date);
+      const expiryNote = q.status === "approved" && days !== null && days < 0
+        ? ' <span class="badge red">Expired</span>'
+        : q.status === "approved" && days !== null && days <= 90
+          ? ' <span class="badge amber">Expires in ' + esc(days) + "d</span>" : "";
+      return "<tr><td><strong>" + esc(q.type_name) + "</strong></td>" +
+        "<td>" + esc(fmtDate(q.expiry_date)) + expiryNote + "</td>" +
+        "<td>" + statusBadge(q.status) +
+          (q.admin_note ? '<br><span class="muted small">' + esc(q.admin_note) + "</span>" : "") + "</td>" +
+        "<td>" + esc(fmtDate(q.created_at)) + "</td></tr>";
+    }).join("");
+    return "<h3>" + esc(org) + "</h3>" +
+      '<div class="table-wrap"><table><thead><tr><th>Can teach</th>' +
+      "<th>Expires</th><th>Status</th><th>Submitted</th></tr></thead><tbody>" +
+      rows + "</tbody></table></div>";
   }).join("");
 
   setView(pageHead("My qualifications") +
     '<section class="card"><h2>What is a qualification?</h2>' +
       '<p class="muted small">' + esc(QUALIFICATIONS_HELP) + "</p></section>" +
-    '<section class="card"><h2>Submit a qualification</h2>' +
-      '<p class="muted small">Choose the organization, then the certificate you ' +
-      "can teach under it, and upload proof of your instructor certification " +
-      "(PDF, JPG, PNG or WebP, up to 8 MB). An admin approves it before you can " +
-      "issue that certificate type.</p>" +
+    '<section class="card"><h2>Add a qualification</h2>' +
+      '<p class="muted small">You can teach for multiple organizations — ' +
+      "add one qualification per organization/certificate (for example BLS " +
+      "under the AHA and First Aid under the Red Cross). Choose the " +
+      "organization, then the certificate you can teach under it, and upload " +
+      "proof of your instructor certification (PDF, JPG, PNG or WebP, up to " +
+      "8 MB). An admin approves it before you can issue that certificate type.</p>" +
       '<form id="qual-form" novalidate><div class="alert" role="alert"></div>' +
       '<div class="form-grid">' +
         orgCertFieldsHtml(organizations) +
@@ -1790,11 +2167,9 @@ async function viewMyQualifications(params, query, seq) {
           '<input type="file" name="proof" required accept=".pdf,.jpg,.jpeg,.png,.webp">') +
       "</div>" +
       '<button type="submit" class="btn">Submit for approval</button></form></section>' +
-    '<section class="card"><h2>Your qualifications</h2>' +
-      (quals.length
-        ? '<div class="table-wrap"><table><thead><tr><th>Type</th><th>Organization</th>' +
-          "<th>Expires</th><th>Status</th><th>Submitted</th></tr></thead><tbody>" +
-          rows + "</tbody></table></div>"
+    '<section class="card"><h2>Your qualifications by organization</h2>' +
+      (byOrg.size
+        ? groupedHtml
         : '<p class="muted">No qualifications yet. Submit your first one above.</p>') +
     "</section>");
 
@@ -1887,13 +2262,14 @@ async function viewDirectory(params, query, seq) {
   const people = data.items || [];
   const cards = people.map(function (p) {
     const quals = (p.qualifications || []).map(function (q) {
-      return '<span class="badge navy">' + esc(q.type_name) +
-        (q.organization ? " · " + esc(q.organization) : "") + "</span>";
+      return '<span class="badge navy">' + esc(qualSummaryLabel(q)) + "</span>";
     }).join(" ");
-    return '<article class="card" style="margin-bottom:0"><h3>' + esc(p.name) +
+    return '<article class="card" style="margin-bottom:0">' +
+      '<div class="instructor-head">' + avatarHtml(p) +
+      "<div><h3>" + esc(p.name) +
       (p.role === "admin" ? ' <span class="badge navy">Admin</span>' : "") + "</h3>" +
       '<p class="muted small">' + esc(genderLabel(p.gender)) +
-      (p.phone ? "<br>" + esc(p.phone) : "") + "</p>" +
+      (p.phone ? "<br>" + esc(p.phone) : "") + "</p></div></div>" +
       "<p>" + (quals || '<span class="muted small">No approved qualifications listed.</span>') + "</p></article>";
   }).join("");
   setView(pageHead("Instructor directory") +
@@ -2728,13 +3104,46 @@ function chatTime(iso) {
     : d.toLocaleDateString(undefined, { month: "short", day: "numeric" }) + ", " + time;
 }
 
+const chatImageCache = new Map();
+function hydrateChatImages(root) {
+  (root || document).querySelectorAll("[data-chat-image]:not([data-loaded])")
+    .forEach(function (el) {
+      el.dataset.loaded = "1";
+      const id = el.getAttribute("data-chat-image");
+      if (!chatImageCache.has(id)) {
+        chatImageCache.set(id, fetch(
+          window.API_BASE + "/api/chat/messages/" +
+            encodeURIComponent(id) + "/image",
+          { headers: state.token
+              ? { Authorization: "Bearer " + state.token } : {} })
+          .then(function (res) {
+            if (!res.ok) throw new Error("image " + res.status);
+            return res.blob();
+          })
+          .then(function (blob) { return URL.createObjectURL(blob); }));
+      }
+      chatImageCache.get(id).then(function (url) {
+        el.innerHTML = '<img class="chat-image-img" src="' + url +
+          '" alt="Chat image">';
+        el.addEventListener("click", function () {
+          const overlay = document.createElement("div");
+          overlay.className = "chat-image-overlay";
+          overlay.innerHTML = '<img src="' + url + '" alt="Chat image">';
+          overlay.addEventListener("click", function () { overlay.remove(); });
+          document.body.appendChild(overlay);
+        });
+      }).catch(function () {
+        el.innerHTML = '<span class="muted small">Image unavailable</span>';
+      });
+    });
+}
+
 function chatMessageHtml(msg) {
   const meHandle = chatState ? chatState.meHandle : null;
   const announcement = msg.is_announcement && !msg.deleted;
   let html = '<article class="chat-msg' + (announcement ? " chat-announcement" : "") +
     (msg.mine ? " mine" : "") + '" id="chat-msg-' + msg.id + '" data-msg-id="' + msg.id + '">';
-  html += '<span class="avatar chat-avatar" aria-hidden="true">' +
-    esc(initials(msg.author.name)) + "</span>";
+  html += avatarHtml(msg.author, "chat-avatar");
   html += '<div class="chat-msg-main">';
   html += '<div class="chat-msg-head"><strong>' + esc(msg.author.name) + "</strong>";
   if (msg.author.handle) {
@@ -2758,8 +3167,15 @@ function chatMessageHtml(msg) {
   if (msg.deleted) {
     html += '<p class="chat-body chat-deleted">This message was deleted.</p>';
   } else {
-    html += '<div class="chat-body">' +
-      window.renderChatBody(msg.body, msg.mentions, meHandle) + "</div>";
+    if (msg.image) {
+      html += '<button type="button" class="chat-image" data-chat-image="' +
+        msg.id + '" aria-label="View image larger">' +
+        '<span class="muted small">Loading image…</span></button>';
+    }
+    if (msg.body) {
+      html += '<div class="chat-body">' +
+        window.renderChatBody(msg.body, msg.mentions, meHandle) + "</div>";
+    }
     if (msg.reactions && msg.reactions.length) {
       html += '<div class="chat-reactions">' + msg.reactions.map(function (r) {
         return '<button type="button" class="reaction-chip' + (r.mine ? " mine" : "") +
@@ -2827,6 +3243,8 @@ function renderChatMessages(keepScroll) {
   else if (keepScroll === "preserve" && el) {
     el.scrollTop = prevTop + (el.scrollHeight - prevHeight);
   }
+  hydrateAvatars(list);
+  hydrateChatImages(list);
   wireChatActions();
 }
 
@@ -2995,11 +3413,20 @@ function renderPinnedAnnouncement(pinned) {
   slot.innerHTML = '<div class="chat-pinned-inner">' + icon("megaphone") +
     "<div><strong>Announcement</strong> <span class=\"muted small\">" +
     esc(pinned.author.name) + " · " + esc(chatTime(pinned.created_at)) + "</span>" +
-    '<div class="chat-body">' +
-    window.renderChatBody(pinned.body, pinned.mentions,
-      chatState ? chatState.meHandle : null) + "</div></div>" +
+    (pinned.image
+      ? '<button type="button" class="chat-image" data-chat-image="' +
+        pinned.id + '" aria-label="View image larger">' +
+        '<span class="muted small">Loading image…</span></button>'
+      : "") +
+    (pinned.body
+      ? '<div class="chat-body">' +
+        window.renderChatBody(pinned.body, pinned.mentions,
+          chatState ? chatState.meHandle : null) + "</div>"
+      : "") +
+    "</div>" +
     '<button type="button" class="btn small ghost" data-pinned-jump="' + pinned.id +
     '">View</button></div>';
+  hydrateChatImages(slot);
   const btn = slot.querySelector("[data-pinned-jump]");
   if (btn) btn.addEventListener("click", function () {
     jumpToChatMessage(pinned.id);
@@ -3088,6 +3515,7 @@ async function viewChat(params, query, seq) {
       '<div id="chat-reply-bar" class="chat-reply-bar" hidden></div>' +
       '<form id="chat-form" class="chat-composer">' +
         '<div class="chat-mention-box" id="chat-mention-box" hidden></div>' +
+        '<div id="chat-attach-preview" class="chat-attach-preview" hidden></div>' +
         '<textarea id="chat-input" rows="2" maxlength="2000" ' +
           'placeholder="Message instructors… @name or @all to mention" ' +
           'aria-label="Message instructors"></textarea>' +
@@ -3097,6 +3525,11 @@ async function viewChat(params, query, seq) {
               '<input type="checkbox" id="chat-announce"> ' + icon("megaphone") +
               " Announcement</label>"
             : '<span class="muted small">Enter to send · Shift+Enter for new line</span>') +
+          '<label class="btn secondary chat-attach" for="chat-image-file">' +
+            icon("image") + "Image</label>" +
+          '<input type="file" id="chat-image-file" class="visually-hidden" ' +
+            'accept=".jpg,.jpeg,.png,.webp,.gif,image/jpeg,image/png,' +
+            'image/webp,image/gif">' +
           '<button type="submit" class="btn chat-send" id="chat-send">' +
             icon("send") + "Send</button>" +
         "</div>" +
@@ -3174,10 +3607,12 @@ async function viewChat(params, query, seq) {
     mentionBox.innerHTML = mentionChoices.map(function (m, i) {
       return '<button type="button" class="chat-mention-choice' +
         (i === mentionIndex ? " active" : "") + '" data-handle="' + esc(m.handle) + '">' +
+        avatarHtml(m, "avatar-sm") +
         "<strong>@" + esc(m.handle) + "</strong><span>" + esc(m.name) +
         (m.role ? " · " + esc(m.role) : "") + "</span></button>";
     }).join("");
     mentionBox.hidden = false;
+    hydrateAvatars(mentionBox);
     mentionBox.querySelectorAll("[data-handle]").forEach(function (btn) {
       btn.addEventListener("mousedown", function (ev) {
         ev.preventDefault();
@@ -3224,20 +3659,77 @@ async function viewChat(params, query, seq) {
     setTimeout(closeMentions, 150);
   });
 
+  let attachedImage = null;
+  const imageInput = document.getElementById("chat-image-file");
+  const attachPreview = document.getElementById("chat-attach-preview");
+  function clearAttachment() {
+    attachedImage = null;
+    imageInput.value = "";
+    attachPreview.hidden = true;
+    attachPreview.innerHTML = "";
+  }
+  imageInput.addEventListener("change", function () {
+    const file = imageInput.files && imageInput.files[0];
+    if (!file) return;
+    attachedImage = file;
+    const url = URL.createObjectURL(file);
+    attachPreview.hidden = false;
+    attachPreview.innerHTML = '<img src="' + url + '" alt="Attached image">' +
+      '<span class="muted small">Image attached — add a caption if you ' +
+      "like, then Send.</span>" +
+      '<button type="button" class="btn small ghost" ' +
+      'id="chat-attach-remove">Remove</button>';
+    document.getElementById("chat-attach-remove")
+      .addEventListener("click", clearAttachment);
+    input.focus();
+  });
+
+  async function resizeChatImage(file) {
+    if (file.type === "image/gif") return file; // keep animation
+    const bitmap = await createImageBitmap(file);
+    const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+    if (scale === 1 && file.size <= 1500000) return file;
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(bitmap.width * scale);
+    canvas.height = Math.round(bitmap.height * scale);
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise(function (resolve) {
+      canvas.toBlob(resolve, "image/jpeg", 0.85);
+    });
+    if (!blob) return file;
+    return new File([blob], "chat-image.jpg", { type: "image/jpeg" });
+  }
+
   bindForm(document.getElementById("chat-form"), async function () {
     const text = input.value.trim();
-    if (!text) return;
+    if (!text && !attachedImage) return;
     const announceBox = document.getElementById("chat-announce");
-    const data2 = await api("/api/chat/messages", {
-      method: "POST",
-      body: {
-        body: text,
-        parent_id: chatState.replyTo ? chatState.replyTo.id : undefined,
-        announcement: announceBox ? announceBox.checked : false,
-      },
-    });
+    let data2;
+    if (attachedImage) {
+      let upload = attachedImage;
+      try { upload = await resizeChatImage(attachedImage); } catch (e) { /* server validates */ }
+      const form = new FormData();
+      form.append("body", text);
+      if (chatState.replyTo) form.append("parent_id", chatState.replyTo.id);
+      form.append("announcement", announceBox && announceBox.checked ? "1" : "0");
+      form.append("image", upload);
+      data2 = await api("/api/chat/messages", { method: "POST", form: form });
+    } else {
+      data2 = await api("/api/chat/messages", {
+        method: "POST",
+        body: {
+          body: text,
+          parent_id: chatState.replyTo ? chatState.replyTo.id : undefined,
+          announcement: announceBox ? announceBox.checked : false,
+        },
+      });
+    }
     mergeChatMessages([data2.item]);
     input.value = "";
+    clearAttachment();
     if (announceBox) announceBox.checked = false;
     chatState.replyTo = null;
     renderReplyBar();

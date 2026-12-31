@@ -999,7 +999,7 @@ test('admin creates instructor with temp password; validation errors are {error}
 import { createRequire } from 'node:module';
 const { renderChatBody } = createRequire(import.meta.url)('../docs/chat-text.js');
 
-async function makeStudent(env, adminToken) {
+async function makeStudentAccount(env, adminToken) {
   // Instructor issues a cert to a student, student claims account.
   const inst = await makeInstructor(env, adminToken, `chat-teacher-${Date.now()}@example.com`);
   await req(env, 'PATCH', `/api/admin/instructors/${inst.id}`,
@@ -1033,7 +1033,7 @@ test('chat: students and pending instructors blocked, approved can post/list', a
   const pending = await makeInstructor(env, admin.token, 'chat-pending@example.com',
     { approve: false });
   assert.equal(pending.login.status, 403);
-  const student = await makeStudent(env, admin.token);
+  const student = await makeStudentAccount(env, admin.token);
 
   for (const path of ['/api/chat/messages', '/api/chat/members',
                       '/api/chat/notifications', '/api/chat/unread-count']) {
@@ -1530,4 +1530,528 @@ test('public instructors page: publish toggle, approved only, phone hidden by de
   pub = await req(env, 'GET', '/api/public/instructors');
   assert.equal(pub.json.published, false);
   assert.equal(pub.json.items.length, 0);
+});
+
+// ---------------------------------------------------------- profile pictures
+
+const JPEG_BYTES = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4, 0xff, 0xd9]);
+const PNG_BYTES = new Uint8Array(
+  [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 5, 6, 7, 8]);
+
+function pictureForm({ filename = 'me.jpg', type = 'image/jpeg',
+  bytes = JPEG_BYTES, privacy } = {}) {
+  const form = new FormData();
+  form.set('picture', new File([bytes], filename, { type }));
+  if (privacy) form.set('privacy', privacy);
+  return form;
+}
+
+test('profile picture: upload, validation, replace, remove', async () => {
+  const env = makeEnv();
+  const admin = await setupAdmin(env);
+  const inst = await makeInstructor(env, admin.token, 'pic@example.com');
+
+  // Default privacy is instructors-only.
+  const up = await req(env, 'POST', '/api/auth/profile-picture',
+    { token: inst.token, form: pictureForm() });
+  assert.equal(up.status, 200, JSON.stringify(up.json));
+  assert.equal(up.json.user.has_avatar, true);
+  assert.equal(up.json.user.avatar_privacy, 'instructors');
+
+  const got = await req(env, 'GET', `/api/users/${inst.id}/avatar`,
+    { token: inst.token });
+  assert.equal(got.status, 200);
+  assert.equal(got.headers.get('content-type'), 'image/jpeg');
+  assert.match(got.headers.get('cache-control'), /must-revalidate/);
+
+  // Wrong type, spoofed content, oversize, bad privacy all rejected.
+  const badExt = await req(env, 'POST', '/api/auth/profile-picture',
+    { token: inst.token, form: pictureForm({ filename: 'me.gif', type: 'image/gif' }) });
+  assert.equal(badExt.status, 400);
+  const spoofed = await req(env, 'POST', '/api/auth/profile-picture', {
+    token: inst.token,
+    form: pictureForm({ filename: 'me.jpg', bytes: new TextEncoder().encode('not an image') }),
+  });
+  assert.equal(spoofed.status, 400);
+  const big = new Uint8Array(2 * 1024 * 1024 + 10);
+  big.set([0xff, 0xd8, 0xff]);
+  const tooBig = await req(env, 'POST', '/api/auth/profile-picture',
+    { token: inst.token, form: pictureForm({ bytes: big }) });
+  assert.equal(tooBig.status, 400);
+  const badPrivacy = await req(env, 'PATCH', '/api/auth/profile',
+    { token: inst.token, body: { avatar_privacy: 'everyone' } });
+  assert.equal(badPrivacy.status, 400);
+
+  // Replace with PNG + explicit privacy.
+  const replaced = await req(env, 'POST', '/api/auth/profile-picture', {
+    token: inst.token,
+    form: pictureForm({
+      filename: 'me.png', type: 'image/png', bytes: PNG_BYTES, privacy: 'private',
+    }),
+  });
+  assert.equal(replaced.status, 200);
+  assert.equal(replaced.json.user.avatar_privacy, 'private');
+  const gotPng = await req(env, 'GET', `/api/users/${inst.id}/avatar`,
+    { token: inst.token });
+  assert.equal(gotPng.headers.get('content-type'), 'image/png');
+
+  // Remove own picture; privacy preference is kept for next upload.
+  const removed = await req(env, 'DELETE', '/api/auth/profile-picture',
+    { token: inst.token });
+  assert.equal(removed.status, 200);
+  assert.equal(removed.json.user.has_avatar, false);
+  assert.equal(removed.json.user.avatar_privacy, 'private');
+  const gone = await req(env, 'GET', `/api/users/${inst.id}/avatar`,
+    { token: inst.token });
+  assert.equal(gone.status, 404);
+
+  // Students cannot upload profile pictures.
+  const student = await makeStudentAccount(env, admin.token);
+  const studentUp = await req(env, 'POST', '/api/auth/profile-picture',
+    { token: student.token, form: pictureForm() });
+  assert.equal(studentUp.status, 403);
+});
+
+test('profile picture privacy matrix: private / instructors / public', async () => {
+  const env = makeEnv();
+  const admin = await setupAdmin(env);
+  const owner = await makeInstructor(env, admin.token, 'owner@example.com');
+  const other = await makeInstructor(env, admin.token, 'other@example.com');
+  const student = await makeStudentAccount(env, admin.token);
+
+  // Pending instructor with a (manually inserted) session: treated as public.
+  const pending = await makeInstructor(env, admin.token, 'pending@example.com',
+    { approve: false });
+  const pendingToken = 'pending-test-token';
+  const hash = [...new Uint8Array(await crypto.subtle.digest(
+    'SHA-256', new TextEncoder().encode(pendingToken)))]
+    .map((b) => b.toString(16).padStart(2, '0')).join('');
+  env.DB._db.prepare(
+    'INSERT INTO sessions (user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?)',
+  ).run(pending.id, hash, '2999-01-01T00:00:00.000Z', new Date().toISOString());
+
+  const viewers = {
+    anonymous: {},
+    student: { token: student.token },
+    pending: { token: pendingToken },
+    instructor: { token: other.token },
+    owner: { token: owner.token },
+    admin: { token: admin.token },
+  };
+  const avatar = (viewer) => req(env, 'GET', `/api/users/${owner.id}/avatar`, viewer);
+
+  for (const [privacy, allowed] of [
+    ['private', ['owner', 'admin']],
+    ['instructors', ['instructor', 'owner', 'admin']],
+    // Public but page not published yet: anonymous/student/pending still no.
+    ['public', ['instructor', 'owner', 'admin']],
+  ]) {
+    const up = await req(env, 'POST', '/api/auth/profile-picture',
+      { token: owner.token, form: pictureForm({ privacy }) });
+    assert.equal(up.status, 200, JSON.stringify(up.json));
+    for (const [name, viewer] of Object.entries(viewers)) {
+      const res = await avatar(viewer);
+      assert.equal(res.status, allowed.includes(name) ? 200 : 404,
+        `${privacy} picture viewed by ${name}`);
+    }
+    // Payload filtering: directory/chat only flag the picture when allowed.
+    const members = await req(env, 'GET', '/api/chat/members',
+      { token: other.token });
+    const ownerMember = members.json.items.find((m) => m.id === owner.id);
+    assert.equal(ownerMember.has_avatar, privacy !== 'private',
+      `chat member has_avatar for ${privacy}`);
+  }
+
+  // Publish the public page: now public picture is visible to everyone,
+  // and the public payload carries avatar_url.
+  await req(env, 'PATCH', '/api/admin/settings',
+    { token: admin.token, body: { public_instructors_published: true } });
+  for (const [name, viewer] of Object.entries(viewers)) {
+    const res = await avatar(viewer);
+    assert.equal(res.status, 200, `published public picture viewed by ${name}`);
+  }
+  let pub = await req(env, 'GET', '/api/public/instructors');
+  let pubOwner = pub.json.items.find((i) => i.name.includes('owner@'));
+  assert.ok(pubOwner.avatar_url, 'public avatar_url present');
+  assert.match(pubOwner.avatar_url, new RegExp(`^/api/users/${owner.id}/avatar`));
+
+  // Downgrade to instructors-only: public page + anonymous lose it at once.
+  await req(env, 'PATCH', '/api/auth/profile',
+    { token: owner.token, body: { avatar_privacy: 'instructors' } });
+  assert.equal((await avatar(viewers.anonymous)).status, 404);
+  pub = await req(env, 'GET', '/api/public/instructors');
+  pubOwner = pub.json.items.find((i) => i.name.includes('owner@'));
+  assert.equal(pubOwner.avatar_url, null);
+
+  // Admin moderation: remove someone else's picture; instructor cannot.
+  const otherRemove = await req(env, 'DELETE',
+    `/api/admin/instructors/${owner.id}/profile-picture`,
+    { token: other.token });
+  assert.equal(otherRemove.status, 403);
+  const adminRemove = await req(env, 'DELETE',
+    `/api/admin/instructors/${owner.id}/profile-picture`,
+    { token: admin.token });
+  assert.equal(adminRemove.status, 200);
+  assert.equal(adminRemove.json.item.has_avatar, false);
+  assert.equal((await avatar(viewers.owner)).status, 404);
+});
+
+test('header profile links to account page (markup)', () => {
+  const appJs = readFileSync(join(here, '..', 'docs', 'app.js'), 'utf8');
+  // Mobile top bar + sidebar/drawer user card both link the profile to #/account.
+  assert.ok(appJs.includes('profile-link profile-link-top'));
+  assert.ok((appJs.match(/href="#\/account"/g) || []).length >= 2);
+  assert.ok(appJs.includes('aria-label="Open your account"'));
+  // Privacy options + upload wired on the account page.
+  for (const level of ['private', 'instructors', 'public']) {
+    assert.ok(appJs.includes(`value: "${level}"`), `privacy option ${level}`);
+  }
+  assert.ok(appJs.includes('/api/auth/profile-picture'));
+});
+
+// ------------------------------------------- qualification implications
+
+async function orgByShortName(env, token, shortName) {
+  const r = await req(env, 'GET', '/api/organizations?all=1', { token });
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  const org = r.json.items.find((o) => o.short_name === shortName
+    || o.name === shortName);
+  assert.ok(org, `organization ${shortName}`);
+  return org;
+}
+
+test('implications: AHA BLS also qualifies for Heartsaver (seeded rule)', async () => {
+  const env = makeEnv();
+  const admin = await setupAdmin(env);
+  const inst = await makeInstructor(env, admin.token, 'bls@example.com');
+  await req(env, 'PATCH', `/api/admin/instructors/${inst.id}`,
+    { token: admin.token, body: { certificate_mode: 'free' } });
+  const bls = await typeId(env, 'BLS');
+  const heartsaver = await typeId(env, 'HEARTSAVER');
+  const firstAid = await typeId(env, 'FIRST-AID');
+
+  // Heartsaver type seeded; AHA includes it; seeded rule BLS -> Heartsaver.
+  const aha = await orgByShortName(env, admin.token, 'AHA');
+  assert.ok(aha.certificate_type_ids.includes(heartsaver),
+    'AHA can give Heartsaver');
+  assert.ok(aha.implications.some((r) =>
+    r.from_certificate_type_id === bls
+    && r.to_certificate_type_id === heartsaver), 'seeded BLS -> Heartsaver rule');
+
+  // Before BLS approval: Heartsaver issuance blocked.
+  const blocked = await req(env, 'POST', '/api/certificates', {
+    token: inst.token,
+    body: {
+      new_student: { name: 'HS One', email: 'hs1@example.com' },
+      certificate_type_id: heartsaver,
+    },
+  });
+  assert.equal(blocked.status, 403);
+
+  // Approve BLS under AHA -> Heartsaver issuance works, org defaults to AHA.
+  const blsQualId = await qualifyInstructor(env, admin.token, inst, bls);
+  const issued = await req(env, 'POST', '/api/certificates', {
+    token: inst.token,
+    body: {
+      new_student: { name: 'HS Two', email: 'hs2@example.com' },
+      certificate_type_id: heartsaver,
+    },
+  });
+  assert.equal(issued.status, 201, JSON.stringify(issued.json));
+  assert.equal(issued.json.item.type_name, 'Heartsaver');
+  assert.equal(issued.json.item.organization, 'AHA');
+
+  // Unrelated certificate still blocked.
+  const unrelated = await req(env, 'POST', '/api/certificates', {
+    token: inst.token,
+    body: {
+      new_student: { name: 'FA One', email: 'fa1@example.com' },
+      certificate_type_id: firstAid,
+    },
+  });
+  assert.equal(unrelated.status, 403);
+
+  // My qualifications shows Heartsaver as implied/included with BLS.
+  const mine = await req(env, 'GET', '/api/my/qualifications',
+    { token: inst.token });
+  assert.equal(mine.json.implied_items.length, 1);
+  assert.equal(mine.json.implied_items[0].type_name, 'Heartsaver');
+  assert.equal(mine.json.implied_items[0].included_with, 'BLS');
+  assert.equal(mine.json.implied_items[0].organization, 'AHA');
+
+  // Rejecting (removing) the source BLS qualification removes the implied one.
+  const reject = await req(env, 'POST',
+    `/api/admin/qualifications/${blsQualId}/reject`,
+    { token: admin.token, body: {} });
+  assert.equal(reject.status, 200);
+  const afterReject = await req(env, 'POST', '/api/certificates', {
+    token: inst.token,
+    body: {
+      new_student: { name: 'HS Three', email: 'hs3@example.com' },
+      certificate_type_id: heartsaver,
+    },
+  });
+  assert.equal(afterReject.status, 403);
+  const mineAfter = await req(env, 'GET', '/api/my/qualifications',
+    { token: inst.token });
+  assert.equal(mineAfter.json.implied_items.length, 0);
+});
+
+test('implications: admin can add/remove rules; invalid rules rejected', async () => {
+  const env = makeEnv();
+  const admin = await setupAdmin(env);
+  const inst = await makeInstructor(env, admin.token, 'rules@example.com');
+  await req(env, 'PATCH', `/api/admin/instructors/${inst.id}`,
+    { token: admin.token, body: { certificate_mode: 'free' } });
+  const bls = await typeId(env, 'BLS');
+  const heartsaver = await typeId(env, 'HEARTSAVER');
+  const firstAid = await typeId(env, 'FIRST-AID');
+  const aha = await orgByShortName(env, admin.token, 'AHA');
+  await qualifyInstructor(env, admin.token, inst, bls);
+
+  // Invalid: First Aid is not an AHA certificate; self-implication.
+  const invalid = await req(env, 'PATCH', `/api/admin/organizations/${aha.id}`, {
+    token: admin.token,
+    body: { implications: [
+      { from_certificate_type_id: bls, to_certificate_type_id: firstAid }] },
+  });
+  assert.equal(invalid.status, 400);
+  const selfRule = await req(env, 'PATCH', `/api/admin/organizations/${aha.id}`, {
+    token: admin.token,
+    body: { implications: [
+      { from_certificate_type_id: bls, to_certificate_type_id: bls }] },
+  });
+  assert.equal(selfRule.status, 400);
+
+  // Remove the seeded rule -> Heartsaver no longer implied.
+  const removed = await req(env, 'PATCH', `/api/admin/organizations/${aha.id}`,
+    { token: admin.token, body: { implications: [] } });
+  assert.equal(removed.status, 200, JSON.stringify(removed.json));
+  assert.equal(removed.json.item.implications.length, 0);
+  const blocked = await req(env, 'POST', '/api/certificates', {
+    token: inst.token,
+    body: {
+      new_student: { name: 'HS Blocked', email: 'hsb@example.com' },
+      certificate_type_id: heartsaver,
+    },
+  });
+  assert.equal(blocked.status, 403);
+
+  // Add it back -> works again.
+  const added = await req(env, 'PATCH', `/api/admin/organizations/${aha.id}`, {
+    token: admin.token,
+    body: { implications: [
+      { from_certificate_type_id: bls, to_certificate_type_id: heartsaver }] },
+  });
+  assert.equal(added.status, 200);
+  assert.equal(added.json.item.implications.length, 1);
+  assert.equal(added.json.item.implications[0].from_name, 'BLS');
+  assert.equal(added.json.item.implications[0].to_name, 'Heartsaver');
+  const issued = await req(env, 'POST', '/api/certificates', {
+    token: inst.token,
+    body: {
+      new_student: { name: 'HS Back', email: 'hsback@example.com' },
+      certificate_type_id: heartsaver,
+    },
+  });
+  assert.equal(issued.status, 201, JSON.stringify(issued.json));
+
+  // Non-admin cannot change rules.
+  const forbidden = await req(env, 'PATCH', `/api/admin/organizations/${aha.id}`,
+    { token: inst.token, body: { implications: [] } });
+  assert.equal(forbidden.status, 403);
+});
+
+test('multi-organization instructor: BLS@AHA + First Aid@Red Cross', async () => {
+  const env = makeEnv();
+  const admin = await setupAdmin(env);
+  const inst = await makeInstructor(env, admin.token, 'multi@example.com');
+  await req(env, 'PATCH', `/api/admin/instructors/${inst.id}`,
+    { token: admin.token, body: { certificate_mode: 'free' } });
+  const bls = await typeId(env, 'BLS');
+  const firstAid = await typeId(env, 'FIRST-AID');
+  const aha = await orgByShortName(env, admin.token, 'AHA');
+  const redCross = await orgByShortName(env, admin.token, 'Red Cross');
+
+  for (const [org, type] of [[aha, bls], [redCross, firstAid]]) {
+    const assign = await req(env, 'POST', '/api/admin/qualifications', {
+      token: admin.token,
+      body: {
+        instructor_id: inst.id, organization_id: org.id,
+        certificate_type_id: type,
+      },
+    });
+    assert.equal(assign.status, 201, JSON.stringify(assign.json));
+  }
+
+  // Admin summary shows both organizations + implied Heartsaver.
+  const list = await req(env, 'GET', '/api/admin/instructors?status=active',
+    { token: admin.token });
+  const row = list.json.items.find((i) => i.id === inst.id);
+  const labels = row.qualifications.map((q) =>
+    `${q.type_name}@${q.organization}${q.implied ? ' (implied)' : ''}`);
+  assert.ok(labels.includes('BLS@AHA'), labels.join(', '));
+  assert.ok(labels.includes('First Aid@Red Cross'), labels.join(', '));
+  assert.ok(labels.includes('Heartsaver@AHA (implied)'), labels.join(', '));
+
+  // Can issue under both organizations.
+  for (const [type, email] of [[bls, 'm1@example.com'], [firstAid, 'm2@example.com']]) {
+    const issued = await req(env, 'POST', '/api/certificates', {
+      token: inst.token,
+      body: {
+        new_student: { name: 'Multi Student', email },
+        certificate_type_id: type,
+      },
+    });
+    assert.equal(issued.status, 201, JSON.stringify(issued.json));
+  }
+
+  // Public page (published) shows both orgs + implied Heartsaver label data.
+  await req(env, 'PATCH', '/api/admin/settings',
+    { token: admin.token, body: { public_instructors_published: true } });
+  const pub = await req(env, 'GET', '/api/public/instructors');
+  const pubRow = pub.json.items.find((i) => i.name.includes('multi@'));
+  const pubLabels = pubRow.qualifications.map((q) =>
+    `${q.type_name}@${q.organization}${q.implied ? ` (included with ${q.included_with})` : ''}`);
+  assert.ok(pubLabels.includes('BLS@AHA'), pubLabels.join(', '));
+  assert.ok(pubLabels.includes('First Aid@Red Cross'), pubLabels.join(', '));
+  assert.ok(pubLabels.includes('Heartsaver@AHA (included with BLS)'),
+    pubLabels.join(', '));
+});
+
+// ---------------------------------------------------------- chat images
+
+function chatImageForm({ caption = '', announcement = false, parentId,
+  bytes = JPEG_BYTES, name = 'photo.jpg', type = 'image/jpeg' } = {}) {
+  const form = new FormData();
+  form.append('body', caption);
+  if (parentId) form.append('parent_id', String(parentId));
+  form.append('announcement', announcement ? '1' : '0');
+  form.append('image', new File([bytes], name, { type }));
+  return form;
+}
+
+test('chat images: upload, caption, fetch permissions, validation', async () => {
+  const env = makeEnv();
+  const admin = await setupAdmin(env);
+  const a = await makeInstructor(env, admin.token, 'img-a@example.com');
+  const b = await makeInstructor(env, admin.token, 'img-b@example.com');
+  const student = await makeStudentAccount(env, admin.token);
+
+  // Image with caption + mention.
+  const posted = await req(env, 'POST', '/api/chat/messages',
+    { token: a.token, form: chatImageForm({ caption: 'Class photo @all' }) });
+  assert.equal(posted.status, 201, JSON.stringify(posted.json));
+  assert.equal(posted.json.item.image.content_type, 'image/jpeg');
+  assert.equal(posted.json.item.body, 'Class photo @all');
+  const msgId = posted.json.item.id;
+
+  // Instructor + admin can fetch; student 403; anonymous 401.
+  for (const [token, want] of [[b.token, 200], [admin.token, 200],
+    [student.token, 403], [null, 401]]) {
+    const r = await req(env, 'GET', `/api/chat/messages/${msgId}/image`,
+      token ? { token } : {});
+    assert.equal(r.status, want, `fetch as ${want}`);
+    if (want === 200) {
+      assert.equal(r.headers.get('content-type'), 'image/jpeg');
+      assert.ok(r.text.length > 0);
+    }
+  }
+
+  // Image-only message (no caption) works; GIF accepted.
+  const gifBytes = new TextEncoder().encode('GIF89a' + 'x'.repeat(20));
+  const gif = await req(env, 'POST', '/api/chat/messages', {
+    token: a.token,
+    form: chatImageForm({ bytes: gifBytes, name: 'anim.gif', type: 'image/gif' }),
+  });
+  assert.equal(gif.status, 201, JSON.stringify(gif.json));
+  assert.equal(gif.json.item.image.content_type, 'image/gif');
+  assert.equal(gif.json.item.body, '');
+
+  // Invalid type / spoofed / oversize rejected.
+  const badExt = await req(env, 'POST', '/api/chat/messages', {
+    token: a.token,
+    form: chatImageForm({ name: 'x.bmp', type: 'image/bmp' }),
+  });
+  assert.equal(badExt.status, 400);
+  const spoof = await req(env, 'POST', '/api/chat/messages', {
+    token: a.token,
+    form: chatImageForm({ bytes: new TextEncoder().encode('not an image') }),
+  });
+  assert.equal(spoof.status, 400);
+  const big = new Uint8Array(5 * 1024 * 1024 + 1);
+  big.set(JPEG_BYTES.subarray(0, 4));
+  const oversize = await req(env, 'POST', '/api/chat/messages',
+    { token: a.token, form: chatImageForm({ bytes: big }) });
+  assert.equal(oversize.status, 400);
+
+  // Student cannot post chat images.
+  const studentPost = await req(env, 'POST', '/api/chat/messages',
+    { token: student.token, form: chatImageForm({ caption: 'hi' }) });
+  assert.equal(studentPost.status, 403);
+
+  // Reactions, reply, edit caption (even to empty) work on image messages.
+  const react = await req(env, 'POST',
+    `/api/chat/messages/${msgId}/reactions`,
+    { token: b.token, body: { emoji: '👍' } });
+  assert.equal(react.status, 200);
+  const reply = await req(env, 'POST', '/api/chat/messages',
+    { token: b.token, body: { body: 'Nice!', parent_id: msgId } });
+  assert.equal(reply.status, 201);
+  const edit = await req(env, 'PATCH', `/api/chat/messages/${msgId}`,
+    { token: a.token, body: { body: '' } });
+  assert.equal(edit.status, 200, JSON.stringify(edit.json));
+  assert.equal(edit.json.item.body, '');
+  assert.ok(edit.json.item.image);
+});
+
+test('chat images: announcement with image is admin-only; delete removes image', async () => {
+  const env = makeEnv();
+  const admin = await setupAdmin(env);
+  const a = await makeInstructor(env, admin.token, 'ann-img@example.com');
+
+  // Instructor announcement (with image) blocked; normal image fine.
+  const blocked = await req(env, 'POST', '/api/chat/messages', {
+    token: a.token,
+    form: chatImageForm({ caption: 'announce', announcement: true }),
+  });
+  assert.equal(blocked.status, 403);
+  const normal = await req(env, 'POST', '/api/chat/messages',
+    { token: a.token, form: chatImageForm({ caption: 'normal' }) });
+  assert.equal(normal.status, 201);
+
+  // Admin announcement with image works and pins with image data.
+  const ann = await req(env, 'POST', '/api/chat/messages', {
+    token: admin.token,
+    form: chatImageForm({ caption: 'New AED trainer!', announcement: true }),
+  });
+  assert.equal(ann.status, 201, JSON.stringify(ann.json));
+  assert.equal(ann.json.item.is_announcement, true);
+  assert.ok(ann.json.item.image);
+  const list = await req(env, 'GET', '/api/chat/messages', { token: a.token });
+  assert.equal(list.json.pinned_announcement.id, ann.json.item.id);
+  assert.ok(list.json.pinned_announcement.image);
+
+  // Deleting a message removes/blocks its image.
+  const msgId = normal.json.item.id;
+  const del = await req(env, 'DELETE', `/api/chat/messages/${msgId}`,
+    { token: a.token });
+  assert.equal(del.status, 200);
+  assert.equal(del.json.item.image, null);
+  const gone = await req(env, 'GET', `/api/chat/messages/${msgId}/image`,
+    { token: a.token });
+  assert.equal(gone.status, 404);
+  const chunks = env.DB._db.prepare(
+    'SELECT COUNT(*) AS n FROM chat_attachment_files').get();
+  // Only the announcement image chunks remain.
+  const attachments = env.DB._db.prepare(
+    'SELECT COUNT(*) AS n FROM chat_attachments').get();
+  assert.equal(attachments.n, 1);
+  assert.ok(chunks.n >= 1);
+
+  // Announcement toggle is admin-only in the UI markup.
+  const appJs = readFileSync(new URL('../docs/app.js', import.meta.url), 'utf8');
+  assert.ok(appJs.includes('isAdmin\n            ? \'<label class="checkbox-row chat-announce-toggle">\''),
+    'announcement toggle rendered only for admins');
+  assert.ok(appJs.includes('id="chat-image-file"'), 'attach input exists');
 });

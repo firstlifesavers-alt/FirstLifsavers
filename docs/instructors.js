@@ -25,14 +25,20 @@
   function instructorCard(person) {
     var quals = (person.qualifications || []).map(function (q) {
       return '<span class="badge navy">' + esc(q.type_name) +
-        (q.organization ? " · " + esc(q.organization) : "") + "</span>";
+        (q.organization ? " · " + esc(q.organization) : "") +
+        (q.implied ? " (included with " + esc(q.included_with) + ")" : "") +
+        "</span>";
     }).join(" ");
     var meta = [genderLabel(person.gender), person.phone || ""]
       .filter(Boolean).join(" · ");
     return (
       '<article class="card instructor-card">' +
         '<div class="instructor-head">' +
-          '<span class="avatar" aria-hidden="true">' + esc(initials(person.name)) + "</span>" +
+          (person.avatar_url
+            ? '<span class="avatar has-picture"><img class="avatar-img" src="' +
+              esc(API_BASE + person.avatar_url) + '" alt=""></span>'
+            : '<span class="avatar" aria-hidden="true">' +
+              esc(initials(person.name)) + "</span>") +
           "<div><h2>" + esc(person.name) +
             (person.role === "admin" ? ' <span class="badge navy">Admin</span>' : "") +
           "</h2>" +

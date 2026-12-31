@@ -381,3 +381,89 @@ INSERT OR IGNORE INTO settings (key, value)
 VALUES ('public_instructors_published', '0');
 INSERT OR IGNORE INTO settings (key, value)
 VALUES ('public_instructors_show_phone', '0');
+
+-- Instructor profile pictures. Metadata + privacy level here; image bytes
+-- chunked (base64) in profile_picture_files, same free-tier D1 pattern as
+-- proof uploads (no R2). privacy: 'private' (only the instructor + admin),
+-- 'instructors' (other approved instructors + admin), 'public' (also the
+-- published public instructors page). A row with content_type NULL means
+-- the instructor picked a privacy level but has no picture right now.
+CREATE TABLE IF NOT EXISTS profile_pictures (
+  user_id INTEGER PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+  content_type TEXT,
+  size INTEGER,
+  privacy TEXT NOT NULL DEFAULT 'instructors'
+    CHECK (privacy IN ('private', 'instructors', 'public')),
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS profile_picture_files (
+  user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  chunk_index INTEGER NOT NULL,
+  data TEXT NOT NULL,
+  PRIMARY KEY (user_id, chunk_index)
+);
+
+-- Heartsaver (AHA course). Validity is a placeholder admin can edit.
+INSERT OR IGNORE INTO certificate_types
+  (name, code, validity_months, description, active, created_at, updated_at)
+VALUES
+  ('Heartsaver', 'HEARTSAVER', 24,
+   'AHA Heartsaver certification (placeholder validity — to confirm).', 1,
+   '1970-01-01T00:00:00.000Z', '1970-01-01T00:00:00.000Z');
+
+-- Qualification implication rules, set by admin per organization:
+-- "qualifying for X under this organization also qualifies for Y"
+-- (seeded example: AHA BLS -> Heartsaver). Implied qualifications are
+-- computed from the source qualification, never stored as separate rows,
+-- so removing/rejecting/expiring the source removes the implied one too.
+CREATE TABLE IF NOT EXISTS organization_qualification_implications (
+  organization_id INTEGER NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
+  from_certificate_type_id INTEGER NOT NULL
+    REFERENCES certificate_types (id) ON DELETE CASCADE,
+  to_certificate_type_id INTEGER NOT NULL
+    REFERENCES certificate_types (id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (organization_id, from_certificate_type_id, to_certificate_type_id),
+  CHECK (from_certificate_type_id != to_certificate_type_id)
+);
+
+-- Seed once (guarded by a settings flag so an admin removing the rule or
+-- the AHA/Heartsaver mapping is not undone by the next schema re-apply):
+-- AHA can give Heartsaver, and AHA BLS also qualifies for Heartsaver.
+INSERT OR IGNORE INTO organization_certificates (organization_id, certificate_type_id)
+SELECT o.id, t.id FROM organizations o, certificate_types t
+WHERE o.short_name = 'AHA' AND t.code = 'HEARTSAVER'
+  AND NOT EXISTS (
+    SELECT 1 FROM settings WHERE key = 'seeded_aha_bls_heartsaver');
+
+INSERT OR IGNORE INTO organization_qualification_implications
+  (organization_id, from_certificate_type_id, to_certificate_type_id, created_at)
+SELECT o.id, f.id, t.id, '1970-01-01T00:00:00.000Z'
+  FROM organizations o, certificate_types f, certificate_types t
+ WHERE o.short_name = 'AHA' AND f.code = 'BLS' AND t.code = 'HEARTSAVER'
+   AND NOT EXISTS (
+     SELECT 1 FROM settings WHERE key = 'seeded_aha_bls_heartsaver');
+
+INSERT OR IGNORE INTO settings (key, value)
+VALUES ('seeded_aha_bls_heartsaver', '1');
+
+-- Chat image attachments, chunked in D1 like proofs/avatars (free tier).
+-- Served only to chat-eligible users (approved instructors + admin);
+-- deleting the message deletes the image bytes too.
+CREATE TABLE IF NOT EXISTS chat_attachments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  message_id INTEGER NOT NULL UNIQUE
+    REFERENCES chat_messages (id) ON DELETE CASCADE,
+  content_type TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chat_attachment_files (
+  attachment_id INTEGER NOT NULL
+    REFERENCES chat_attachments (id) ON DELETE CASCADE,
+  chunk_index INTEGER NOT NULL,
+  data TEXT NOT NULL,
+  PRIMARY KEY (attachment_id, chunk_index)
+);

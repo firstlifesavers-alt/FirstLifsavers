@@ -16,6 +16,19 @@ const PROOF_TYPES = {
   webp: 'image/webp',
 };
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const MAX_AVATAR_BYTES = 2 * 1024 * 1024; // client resizes to 512px first
+const AVATAR_TYPES = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+};
+const AVATAR_PRIVACY_LEVELS = ['private', 'instructors', 'public'];
+const MAX_CHAT_IMAGE_BYTES = 5 * 1024 * 1024;
+const CHAT_IMAGE_TYPES = {
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png',
+  webp: 'image/webp', gif: 'image/gif',
+};
 
 // ---------------------------------------------------------------- utilities
 
@@ -166,6 +179,9 @@ function publicUser(u) {
     token_balance: u.token_balance,
     can_see_directory: !!u.can_see_directory,
     gender: u.gender || null,
+    has_avatar: !!u.avatar_content_type,
+    avatar_privacy: u.avatar_privacy || 'instructors',
+    avatar_version: u.avatar_updated_at || null,
     show_on_public_page: u.show_on_public_page === undefined
       ? true : !!u.show_on_public_page,
     created_at: u.created_at,
@@ -351,9 +367,13 @@ async function authenticate(env, request) {
   const tokenHash = await sha256Hex(match[1].trim());
   const row = await one(env,
     `SELECT s.id AS session_id, s.expires_at, u.*,
-            x.gender, x.show_on_public_page
+            x.gender, x.show_on_public_page,
+            pp.content_type AS avatar_content_type,
+            pp.privacy AS avatar_privacy,
+            pp.updated_at AS avatar_updated_at
        FROM sessions s JOIN users u ON u.id = s.user_id
        LEFT JOIN user_extras x ON x.user_id = u.id
+       LEFT JOIN profile_pictures pp ON pp.user_id = u.id
       WHERE s.token_hash = ?`, tokenHash);
   if (!row) fail(401, 'Invalid or expired session');
   if (row.expires_at <= nowIso()) {
@@ -381,8 +401,13 @@ function requireRole(user, ...roles) {
 }
 
 const USER_SELECT = `
-  SELECT u.*, x.gender, x.show_on_public_page
-    FROM users u LEFT JOIN user_extras x ON x.user_id = u.id`;
+  SELECT u.*, x.gender, x.show_on_public_page,
+         pp.content_type AS avatar_content_type,
+         pp.privacy AS avatar_privacy,
+         pp.updated_at AS avatar_updated_at
+    FROM users u
+    LEFT JOIN user_extras x ON x.user_id = u.id
+    LEFT JOIN profile_pictures pp ON pp.user_id = u.id`;
 
 async function getUserByEmail(env, email) {
   return one(env, `${USER_SELECT} WHERE u.email = ? COLLATE NOCASE`, email);
@@ -527,12 +552,39 @@ async function getOwnedClass(env, user, id) {
 }
 
 async function approvedQualification(env, instructorId, typeId, issueDate) {
-  return one(env,
+  const direct = await one(env,
     `SELECT * FROM qualifications
       WHERE instructor_id = ? AND certificate_type_id = ? AND status = 'approved'
         AND (expiry_date IS NULL OR (expiry_date >= ? AND expiry_date >= ?))
       ORDER BY expiry_date DESC LIMIT 1`,
     instructorId, typeId, todayStr(), issueDate);
+  if (direct) return direct;
+  // Implied qualification: an admin-set rule for an organization says
+  // qualifying for X also qualifies for Y (seeded: AHA BLS -> Heartsaver).
+  // The source qualification must itself be approved and unexpired, and
+  // both certificates must still be ones the organization can give.
+  const implied = await one(env,
+    `SELECT q.*, ft.name AS implied_from_name
+       FROM qualifications q
+       JOIN organizations o
+         ON q.organization = o.name OR q.organization = o.short_name
+       JOIN organization_qualification_implications imp
+         ON imp.organization_id = o.id
+        AND imp.from_certificate_type_id = q.certificate_type_id
+        AND imp.to_certificate_type_id = ?
+       JOIN certificate_types ft ON ft.id = imp.from_certificate_type_id
+       JOIN organization_certificates oc_from
+         ON oc_from.organization_id = o.id
+        AND oc_from.certificate_type_id = imp.from_certificate_type_id
+       JOIN organization_certificates oc_to
+         ON oc_to.organization_id = o.id
+        AND oc_to.certificate_type_id = imp.to_certificate_type_id
+      WHERE q.instructor_id = ? AND q.status = 'approved' AND o.active = 1
+        AND (q.expiry_date IS NULL OR (q.expiry_date >= ? AND q.expiry_date >= ?))
+      ORDER BY q.expiry_date DESC LIMIT 1`,
+    typeId, instructorId, todayStr(), issueDate);
+  if (implied) implied.implied = true;
+  return implied || null;
 }
 
 async function linkStudentUser(env, student) {
@@ -821,6 +873,190 @@ async function getProof(env, key) {
   return bytes;
 }
 
+// ------------------------------------------------------- profile pictures
+// Stored chunked in D1 like proof uploads (free tier, no R2). Privacy:
+// 'private' = only the instructor + admin; 'instructors' = other approved
+// instructors + admin; 'public' = also the published public page.
+
+function validAvatarPrivacy(value) {
+  const v = String(value || '').trim().toLowerCase();
+  if (!AVATAR_PRIVACY_LEVELS.includes(v)) {
+    fail(400, 'avatar_privacy must be private, instructors, or public');
+  }
+  return v;
+}
+
+async function putAvatarBytes(env, userId, arrayBuffer) {
+  const bytes = new Uint8Array(arrayBuffer);
+  let bin = '';
+  const step = 32768;
+  for (let i = 0; i < bytes.length; i += step) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+  }
+  const b64 = btoa(bin);
+  await run(env, 'DELETE FROM profile_picture_files WHERE user_id = ?', userId);
+  for (let i = 0, idx = 0; i < b64.length; i += PROOF_CHUNK_CHARS, idx++) {
+    await run(env,
+      'INSERT INTO profile_picture_files (user_id, chunk_index, data) VALUES (?, ?, ?)',
+      userId, idx, b64.slice(i, i + PROOF_CHUNK_CHARS));
+  }
+}
+
+async function getAvatarBytes(env, userId) {
+  const rows = await all(env,
+    `SELECT data FROM profile_picture_files
+      WHERE user_id = ? ORDER BY chunk_index`, userId);
+  if (!rows.length) return null;
+  const bin = atob(rows.map((r) => r.data).join(''));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+async function deleteAvatar(env, userId) {
+  await run(env, 'DELETE FROM profile_picture_files WHERE user_id = ?', userId);
+  // Keep the privacy preference for the next upload; drop the picture itself.
+  await run(env,
+    `UPDATE profile_pictures SET content_type = NULL, size = NULL, updated_at = ?
+      WHERE user_id = ?`, nowIso(), userId);
+}
+
+/** Sniff the real image type from magic bytes (never trust name/type alone). */
+function sniffImageType(bytes) {
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8
+      && bytes[2] === 0xff) return 'image/jpeg';
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50
+      && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';
+  if (bytes.length >= 12
+      && String.fromCharCode(...bytes.subarray(0, 4)) === 'RIFF'
+      && String.fromCharCode(...bytes.subarray(8, 12)) === 'WEBP') {
+    return 'image/webp';
+  }
+  if (bytes.length >= 6
+      && String.fromCharCode(...bytes.subarray(0, 6)).startsWith('GIF8')) {
+    return 'image/gif';
+  }
+  return null;
+}
+
+/**
+ * May `viewer` (null = anonymous/student/pending) see owner's picture?
+ * Owner row needs: id, role, status, show_on_public_page,
+ * avatar_content_type, avatar_privacy.
+ */
+async function canSeeAvatar(env, viewer, owner) {
+  if (!owner || !owner.avatar_content_type) return false;
+  if (viewer && (viewer.id === owner.id || viewer.role === 'admin')) return true;
+  const privacy = owner.avatar_privacy || 'instructors';
+  if (viewer && isInstructor(viewer)) return privacy !== 'private';
+  if (privacy !== 'public') return false;
+  // Anonymous/student/pending: public pictures only while the public page
+  // is published and this instructor is shown on it.
+  if (!isInstructor(owner) || owner.status !== 'active') return false;
+  if (owner.show_on_public_page !== undefined && !owner.show_on_public_page) {
+    return false;
+  }
+  return (await getSetting(env, 'public_instructors_published', '0')) === '1';
+}
+
+/** Avatar fields for payloads shown to an instructor/admin viewer. */
+function avatarFieldsFor(viewer, row) {
+  const visible = !!row.avatar_content_type && (
+    (row.avatar_privacy || 'instructors') !== 'private'
+    || (viewer && (viewer.id === row.id || viewer.role === 'admin')));
+  return {
+    has_avatar: visible,
+    avatar_version: visible ? (row.avatar_updated_at || null) : null,
+  };
+}
+
+async function handleUploadProfilePicture(env, user, request) {
+  requireRole(user, 'instructor'); // admin passes as instructor-capable
+  const contentType = request.headers.get('Content-Type') || '';
+  if (!contentType.includes('multipart/form-data')) {
+    fail(400, 'A picture file is required (submit as multipart form data)');
+  }
+  let form;
+  try {
+    form = await request.formData();
+  } catch {
+    fail(400, 'Invalid form data');
+  }
+  const picture = form.get('picture');
+  if (!picture || typeof picture === 'string' || !picture.name) {
+    fail(400, 'A picture file is required');
+  }
+  if (picture.size === 0) fail(400, 'Picture file is empty');
+  if (picture.size > MAX_AVATAR_BYTES) {
+    fail(400, 'Picture must be 2MB or smaller');
+  }
+  const ext = (picture.name.split('.').pop() || '').toLowerCase();
+  const expectedMime = AVATAR_TYPES[ext];
+  if (!expectedMime) fail(400, 'Picture must be a JPG, PNG, or WebP image');
+  if (picture.type && picture.type !== 'application/octet-stream'
+      && picture.type !== expectedMime) {
+    fail(400, 'Picture must be a JPG, PNG, or WebP image');
+  }
+  const buffer = await picture.arrayBuffer();
+  if (sniffImageType(new Uint8Array(buffer)) !== expectedMime) {
+    fail(400, 'Picture must be a JPG, PNG, or WebP image');
+  }
+  const existing = await one(env,
+    'SELECT * FROM profile_pictures WHERE user_id = ?', user.id);
+  const privacy = form.get('privacy')
+    ? validAvatarPrivacy(form.get('privacy'))
+    : (existing ? existing.privacy : 'instructors');
+  const ts = nowIso();
+  await putAvatarBytes(env, user.id, buffer);
+  await run(env,
+    `INSERT INTO profile_pictures (user_id, content_type, size, privacy, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET
+       content_type = excluded.content_type, size = excluded.size,
+       privacy = excluded.privacy, updated_at = excluded.updated_at`,
+    user.id, expectedMime, picture.size, privacy, ts);
+  const updated = await getUserById(env, user.id);
+  return [200, { item: publicUser(updated), user: publicUser(updated) }];
+}
+
+async function handleDeleteProfilePicture(env, user, targetId) {
+  // Own picture, or admin removing an instructor's picture (moderation).
+  if (targetId !== user.id && user.role !== 'admin') {
+    fail(403, 'You can only remove your own profile picture');
+  }
+  const target = await getUserById(env, targetId);
+  if (!target || !isInstructor(target)) fail(404, 'Instructor not found');
+  await deleteAvatar(env, targetId);
+  const updated = await getUserById(env, targetId);
+  return [200, { item: publicUser(updated), user: publicUser(updated) }];
+}
+
+async function handleGetAvatar(env, request, id, corsHeaders) {
+  const owner = await getUserById(env, id);
+  if (!owner || !owner.avatar_content_type) fail(404, 'No profile picture');
+  // Optional auth: anonymous/student/pending viewers are treated as public.
+  let viewer = null;
+  if (request.headers.get('Authorization')) {
+    try { viewer = await authenticate(env, request); } catch { viewer = null; }
+  }
+  if (!(await canSeeAvatar(env, viewer, owner))) {
+    fail(404, 'No profile picture');
+  }
+  const bytes = await getAvatarBytes(env, id);
+  if (!bytes) fail(404, 'No profile picture');
+  return new Response(bytes, {
+    status: 200,
+    headers: {
+      ...corsHeaders,
+      'Content-Type': owner.avatar_content_type,
+      // Privacy changes take effect immediately; the ?v= version in the
+      // URL busts caches when the picture itself changes.
+      'Cache-Control': 'private, max-age=0, must-revalidate',
+      ETag: `"avatar-${id}-${owner.avatar_updated_at || ''}"`,
+    },
+  });
+}
+
 
 // ------------------------------------------------------------- organizations
 // An organization (AHA, Red Cross, ...) can give certain certificate types.
@@ -833,6 +1069,14 @@ async function organizationShape(env, org) {
        FROM organization_certificates oc
        JOIN certificate_types t ON t.id = oc.certificate_type_id
       WHERE oc.organization_id = ? ORDER BY t.name`, org.id);
+  const implications = await all(env,
+    `SELECT imp.from_certificate_type_id, imp.to_certificate_type_id,
+            ft.name AS from_name, tt.name AS to_name
+       FROM organization_qualification_implications imp
+       JOIN certificate_types ft ON ft.id = imp.from_certificate_type_id
+       JOIN certificate_types tt ON tt.id = imp.to_certificate_type_id
+      WHERE imp.organization_id = ?
+      ORDER BY ft.name, tt.name`, org.id);
   return {
     id: org.id, name: org.name, short_name: org.short_name,
     display_name: org.short_name || org.name,
@@ -841,7 +1085,50 @@ async function organizationShape(env, org) {
       id: x.id, code: x.code, name: x.name, active: !!x.active,
     })),
     certificate_type_ids: types.map((x) => x.id),
+    implications: implications.map((x) => ({
+      from_certificate_type_id: x.from_certificate_type_id,
+      from_name: x.from_name,
+      to_certificate_type_id: x.to_certificate_type_id,
+      to_name: x.to_name,
+    })),
   };
+}
+
+async function setOrganizationImplications(env, orgId, rules) {
+  if (!Array.isArray(rules)) fail(400, 'implications must be a list');
+  const allowed = new Set((await all(env,
+    `SELECT certificate_type_id FROM organization_certificates
+      WHERE organization_id = ?`, orgId)).map((r) => r.certificate_type_id));
+  const clean = [];
+  const seen = new Set();
+  for (const rule of rules) {
+    const fromId = intOrNull(rule && rule.from_certificate_type_id);
+    const toId = intOrNull(rule && rule.to_certificate_type_id);
+    if (!fromId || !toId) {
+      fail(400, 'Each implication needs from_certificate_type_id and to_certificate_type_id');
+    }
+    if (fromId === toId) {
+      fail(400, 'A certificate cannot imply itself');
+    }
+    await getType(env, fromId);
+    await getType(env, toId);
+    if (!allowed.has(fromId) || !allowed.has(toId)) {
+      fail(400,
+        'Implication certificates must both be certificates this ' +
+        'organization can give (select them above first)');
+    }
+    const key = `${fromId}->${toId}`;
+    if (!seen.has(key)) { seen.add(key); clean.push([fromId, toId]); }
+  }
+  await run(env,
+    'DELETE FROM organization_qualification_implications WHERE organization_id = ?',
+    orgId);
+  for (const [fromId, toId] of clean) {
+    await run(env,
+      `INSERT OR IGNORE INTO organization_qualification_implications
+         (organization_id, from_certificate_type_id, to_certificate_type_id, created_at)
+       VALUES (?, ?, ?, ?)`, orgId, fromId, toId, nowIso());
+  }
 }
 
 async function listOrganizations(env, activeOnly) {
@@ -925,6 +1212,9 @@ async function handleAdminCreateOrganization(env, body) {
   if (Array.isArray(body.certificate_type_ids)) {
     await setOrganizationCertificates(env, org.id, body.certificate_type_ids);
   }
+  if (body.implications !== undefined) {
+    await setOrganizationImplications(env, org.id, body.implications);
+  }
   return [201, { item: await organizationShape(env, org) }];
 }
 
@@ -972,6 +1262,9 @@ async function handleAdminPatchOrganization(env, id, body) {
       fail(400, 'certificate_type_ids must be a list');
     }
     await setOrganizationCertificates(env, id, body.certificate_type_ids);
+  }
+  if (body.implications !== undefined) {
+    await setOrganizationImplications(env, id, body.implications);
   }
   const updated = await one(env, 'SELECT * FROM organizations WHERE id = ?', id);
   return [200, { item: await organizationShape(env, updated) }];
@@ -1023,7 +1316,15 @@ async function handleUpdateProfile(env, user, body) {
     if (!isInstructor(user)) fail(400, 'gender is only for instructors');
     extras.gender = validGender(body.gender, true);
   }
-  if (sets.length === 0 && Object.keys(extras).length === 0) {
+  let avatarPrivacy = null;
+  if (body.avatar_privacy !== undefined) {
+    if (!isInstructor(user)) {
+      fail(400, 'Profile pictures are only for instructors');
+    }
+    avatarPrivacy = validAvatarPrivacy(body.avatar_privacy);
+  }
+  if (sets.length === 0 && Object.keys(extras).length === 0
+      && avatarPrivacy === null) {
     fail(400, 'Nothing to update');
   }
   if (sets.length) {
@@ -1032,6 +1333,14 @@ async function handleUpdateProfile(env, user, body) {
     await run(env, `UPDATE users SET ${sets.join(', ')} WHERE id = ?`, ...params);
   }
   if (Object.keys(extras).length) await setUserExtras(env, user.id, extras);
+  if (avatarPrivacy !== null) {
+    await run(env,
+      `INSERT INTO profile_pictures (user_id, content_type, size, privacy, updated_at)
+       VALUES (?, NULL, NULL, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET
+         privacy = excluded.privacy, updated_at = excluded.updated_at`,
+      user.id, avatarPrivacy, nowIso());
+  }
   const updated = await getUserById(env, user.id);
   return [200, { item: publicUser(updated), user: publicUser(updated) }];
 }
@@ -1057,6 +1366,11 @@ async function handlePublicInstructors(env) {
         role: r.role,
         gender: r.gender || null,
         qualifications: quals.get(r.id) || [],
+        // Only public-level pictures are exposed on the published page.
+        avatar_url: r.avatar_content_type
+          && (r.avatar_privacy || 'instructors') === 'public'
+          ? `/api/users/${r.id}/avatar?v=${encodeURIComponent(r.avatar_updated_at || '')}`
+          : null,
       };
       if (showPhone && r.phone) item.phone = r.phone;
       return item;
@@ -1448,16 +1762,59 @@ async function qualificationsSummary(env, instructorIds, approvedOnly) {
   if (instructorIds.length === 0) return map;
   const placeholders = instructorIds.map(() => '?').join(',');
   const rows = await all(env,
-    `SELECT q.instructor_id, q.organization, q.status, t.name AS type_name
+    `SELECT q.instructor_id, q.organization, q.status, q.certificate_type_id,
+            t.name AS type_name
        FROM qualifications q JOIN certificate_types t ON t.id = q.certificate_type_id
       WHERE q.instructor_id IN (${placeholders})
         ${approvedOnly ? "AND q.status = 'approved'" : ''}
       ORDER BY t.name`, ...instructorIds);
+  const directKeys = new Set();
   for (const r of rows) {
     if (!map.has(r.instructor_id)) map.set(r.instructor_id, []);
     map.get(r.instructor_id).push(approvedOnly
       ? { type_name: r.type_name, organization: r.organization }
       : { type_name: r.type_name, organization: r.organization, status: r.status });
+    if (r.status === 'approved') {
+      directKeys.add(`${r.instructor_id}|${r.certificate_type_id}|${r.organization}`);
+    }
+  }
+  // Implied qualifications (admin rules, e.g. AHA BLS -> Heartsaver): shown
+  // labeled as included with the source certificate, never as a duplicate
+  // manual entry. Only from approved, unexpired source qualifications.
+  const implied = await all(env,
+    `SELECT q.instructor_id, q.organization, q.expiry_date,
+            imp.to_certificate_type_id, tt.name AS type_name,
+            ft.name AS included_with
+       FROM qualifications q
+       JOIN organizations o
+         ON q.organization = o.name OR q.organization = o.short_name
+       JOIN organization_qualification_implications imp
+         ON imp.organization_id = o.id
+        AND imp.from_certificate_type_id = q.certificate_type_id
+       JOIN certificate_types ft ON ft.id = imp.from_certificate_type_id
+       JOIN certificate_types tt ON tt.id = imp.to_certificate_type_id
+       JOIN organization_certificates oc_from
+         ON oc_from.organization_id = o.id
+        AND oc_from.certificate_type_id = imp.from_certificate_type_id
+       JOIN organization_certificates oc_to
+         ON oc_to.organization_id = o.id
+        AND oc_to.certificate_type_id = imp.to_certificate_type_id
+      WHERE q.instructor_id IN (${placeholders})
+        AND q.status = 'approved' AND o.active = 1
+        AND (q.expiry_date IS NULL OR q.expiry_date >= ?)
+      ORDER BY tt.name`, ...instructorIds, todayStr());
+  const impliedSeen = new Set();
+  for (const r of implied) {
+    const key = `${r.instructor_id}|${r.to_certificate_type_id}|${r.organization}`;
+    if (directKeys.has(key) || impliedSeen.has(key)) continue;
+    impliedSeen.add(key);
+    if (!map.has(r.instructor_id)) map.set(r.instructor_id, []);
+    const entry = {
+      type_name: r.type_name, organization: r.organization,
+      implied: true, included_with: r.included_with,
+    };
+    if (!approvedOnly) entry.status = 'approved';
+    map.get(r.instructor_id).push(entry);
   }
   return map;
 }
@@ -1637,6 +1994,7 @@ async function handleDirectory(env, user) {
     items: rows.map((r) => ({
       id: r.id, name: r.name, phone: r.phone, role: r.role,
       gender: r.gender || null,
+      ...avatarFieldsFor(user, r),
       qualifications: quals.get(r.id) || [],
     })),
   }];
@@ -2092,6 +2450,75 @@ async function handleProcessEmails(env) {
 const CHAT_MAX_BODY = 2000;
 const CHAT_EMOJIS = ['👍', '❤️', '😂', '🎉', '👏', '🙏', '🔥', '✅'];
 
+async function putChatImageBytes(env, attachmentId, arrayBuffer) {
+  const bytes = new Uint8Array(arrayBuffer);
+  let bin = '';
+  const step = 32768;
+  for (let i = 0; i < bytes.length; i += step) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+  }
+  const b64 = btoa(bin);
+  for (let i = 0, idx = 0; i < b64.length; i += PROOF_CHUNK_CHARS, idx++) {
+    await run(env,
+      'INSERT INTO chat_attachment_files (attachment_id, chunk_index, data) VALUES (?, ?, ?)',
+      attachmentId, idx, b64.slice(i, i + PROOF_CHUNK_CHARS));
+  }
+}
+
+async function getChatImageBytes(env, attachmentId) {
+  const rows = await all(env,
+    `SELECT data FROM chat_attachment_files
+      WHERE attachment_id = ? ORDER BY chunk_index`, attachmentId);
+  if (!rows.length) return null;
+  const bin = atob(rows.map((r) => r.data).join(''));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+/** Validate an uploaded chat image; returns {buffer, mime, size}. */
+async function validateChatImage(image) {
+  if (!image || typeof image === 'string' || !image.name) {
+    fail(400, 'An image file is required');
+  }
+  if (image.size === 0) fail(400, 'Image file is empty');
+  if (image.size > MAX_CHAT_IMAGE_BYTES) {
+    fail(400, 'Image must be 5MB or smaller');
+  }
+  const ext = (image.name.split('.').pop() || '').toLowerCase();
+  const expectedMime = CHAT_IMAGE_TYPES[ext];
+  if (!expectedMime) fail(400, 'Image must be a JPG, PNG, WebP, or GIF');
+  if (image.type && image.type !== 'application/octet-stream'
+      && image.type !== expectedMime) {
+    fail(400, 'Image must be a JPG, PNG, WebP, or GIF');
+  }
+  const buffer = await image.arrayBuffer();
+  if (sniffImageType(new Uint8Array(buffer)) !== expectedMime) {
+    fail(400, 'Image must be a JPG, PNG, WebP, or GIF');
+  }
+  return { buffer, mime: expectedMime, size: image.size };
+}
+
+async function handleChatImage(env, user, messageId, corsHeaders) {
+  requireChatUser(user); // approved instructors + admin only
+  const row = await one(env,
+    `SELECT msg.deleted_at, att.id AS attachment_id, att.content_type
+       FROM chat_messages msg
+       JOIN chat_attachments att ON att.message_id = msg.id
+      WHERE msg.id = ?`, messageId);
+  if (!row || row.deleted_at) fail(404, 'Image not found');
+  const bytes = await getChatImageBytes(env, row.attachment_id);
+  if (!bytes) fail(404, 'Image not found');
+  return new Response(bytes, {
+    status: 200,
+    headers: {
+      ...corsHeaders,
+      'Content-Type': row.content_type,
+      'Cache-Control': 'private, max-age=0, must-revalidate',
+    },
+  });
+}
+
 function requireChatUser(user) {
   if (!isInstructor(user)) fail(403, 'Instructor chat is for instructors only');
 }
@@ -2134,13 +2561,18 @@ async function ensureChatMembers(env) {
 async function chatMembers(env, me) {
   await ensureChatMembers(env);
   const rows = await all(env,
-    `SELECT u.id, u.name, u.role, m.handle
+    `SELECT u.id, u.name, u.role, m.handle,
+            pp.content_type AS avatar_content_type,
+            pp.privacy AS avatar_privacy,
+            pp.updated_at AS avatar_updated_at
        FROM users u JOIN chat_members m ON m.user_id = u.id
+       LEFT JOIN profile_pictures pp ON pp.user_id = u.id
       WHERE u.role IN ('admin', 'instructor') AND u.status = 'active'
       ORDER BY CASE u.role WHEN 'admin' THEN 0 ELSE 1 END, u.name COLLATE NOCASE`);
   return rows.map((r) => ({
     id: r.id, name: r.name, role: r.role, handle: r.handle,
     is_me: !!me && r.id === me.id,
+    ...avatarFieldsFor(me, r),
   }));
 }
 
@@ -2226,10 +2658,20 @@ async function chatMessageShapes(env, rows, me) {
       is_announcement: !!r.is_announcement,
       mention_all: !!r.mention_all,
       mentions: mentionsBy.get(r.id) || [],
+      image: !deleted && r.image_content_type ? {
+        content_type: r.image_content_type,
+        size: r.image_size,
+      } : null,
       reactions: [...(reactionsBy.get(r.id) || new Map()).values()],
       author: {
         id: r.author_id, name: r.author_name, role: r.author_role,
         handle: r.author_handle,
+        ...avatarFieldsFor(me, {
+          id: r.author_id,
+          avatar_content_type: r.author_avatar_content_type,
+          avatar_privacy: r.author_avatar_privacy,
+          avatar_updated_at: r.author_avatar_updated_at,
+        }),
       },
       parent: r.parent_id ? {
         id: r.parent_id,
@@ -2247,11 +2689,18 @@ async function chatMessageShapes(env, rows, me) {
 const CHAT_SELECT = `
   SELECT msg.*, u.name AS author_name, u.role AS author_role,
          m.handle AS author_handle,
+         pp.content_type AS author_avatar_content_type,
+         pp.privacy AS author_avatar_privacy,
+         pp.updated_at AS author_avatar_updated_at,
+         att.content_type AS image_content_type,
+         att.size AS image_size,
          p.body AS parent_body, p.deleted_at AS parent_deleted_at,
          pu.name AS parent_author_name
     FROM chat_messages msg
     JOIN users u ON u.id = msg.author_id
     LEFT JOIN chat_members m ON m.user_id = msg.author_id
+    LEFT JOIN profile_pictures pp ON pp.user_id = msg.author_id
+    LEFT JOIN chat_attachments att ON att.message_id = msg.id
     LEFT JOIN chat_messages p ON p.id = msg.parent_id
     LEFT JOIN users pu ON pu.id = p.author_id`;
 
@@ -2326,18 +2775,33 @@ async function handleChatList(env, user, url) {
   }];
 }
 
-function validChatBody(body) {
-  const text = str(body && body.body);
-  if (!text) fail(400, 'Message cannot be empty');
+function validChatBody(body, allowEmpty) {
+  const text = str(body && body.body) || '';
+  if (!text && !allowEmpty) fail(400, 'Message cannot be empty');
   if (text.length > CHAT_MAX_BODY) {
     fail(400, `Message must be ${CHAT_MAX_BODY} characters or less`);
   }
   return text;
 }
 
-async function handleChatPost(env, user, body) {
+async function handleChatPost(env, user, body, request) {
   requireChatUser(user);
-  const text = validChatBody(body);
+  let image = null;
+  const contentType = request
+    ? (request.headers.get('Content-Type') || '') : '';
+  if (contentType.includes('multipart/form-data')) {
+    const form = await request.formData();
+    body = {
+      body: form.get('body') || '',
+      parent_id: form.get('parent_id'),
+      announcement: form.get('announcement'),
+    };
+    const file = form.get('image');
+    if (file && typeof file !== 'string' && file.size > 0) {
+      image = await validateChatImage(file);
+    }
+  }
+  const text = validChatBody(body, !!image);
   const announcement = boolVal(body.announcement);
   if (announcement && user.role !== 'admin') {
     fail(403, 'Only admin can post announcements');
@@ -2368,6 +2832,13 @@ async function handleChatPost(env, user, body) {
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
     user.id, parentId, text, announcement ? 1 : 0, mentionAll ? 1 : 0, ts, ts);
   const messageId = lastIdOf(res);
+  if (image) {
+    const att = await run(env,
+      `INSERT INTO chat_attachments (message_id, content_type, size, created_at)
+       VALUES (?, ?, ?, ?)`,
+      messageId, image.mime, image.size, ts);
+    await putChatImageBytes(env, lastIdOf(att), image.buffer);
+  }
   for (const m of mentioned) {
     await run(env,
       'INSERT OR IGNORE INTO chat_mentions (message_id, user_id) VALUES (?, ?)',
@@ -2384,7 +2855,9 @@ async function handleChatEdit(env, user, id, body) {
   const msg = await one(env, 'SELECT * FROM chat_messages WHERE id = ?', id);
   if (!msg || msg.deleted_at) fail(404, 'Message not found');
   if (msg.author_id !== user.id) fail(403, 'You can only edit your own messages');
-  const text = validChatBody(body);
+  const hasImage = await one(env,
+    'SELECT id FROM chat_attachments WHERE message_id = ?', id);
+  const text = validChatBody(body, !!hasImage);
   const members = await chatMembers(env, user);
   const oldMentions = await all(env,
     'SELECT user_id FROM chat_mentions WHERE message_id = ?', id);
@@ -2427,6 +2900,14 @@ async function handleChatDelete(env, user, id) {
       WHERE id = ?`,
     ts, user.id, ts, id);
   await run(env, 'DELETE FROM chat_reactions WHERE message_id = ?', id);
+  const attachment = await one(env,
+    'SELECT id FROM chat_attachments WHERE message_id = ?', id);
+  if (attachment) {
+    await run(env,
+      'DELETE FROM chat_attachment_files WHERE attachment_id = ?',
+      attachment.id);
+    await run(env, 'DELETE FROM chat_attachments WHERE id = ?', attachment.id);
+  }
   return [200, { item: await getChatMessage(env, id, user) }];
 }
 
@@ -2619,6 +3100,10 @@ export async function handleRequest(request, env) {
     if (method === 'GET' && path === '/api/public/instructors') {
       return respond(await handlePublicInstructors(env));
     }
+    if (method === 'GET' && seg[0] === 'api' && seg[1] === 'users'
+        && idAt(2) && seg[3] === 'avatar' && seg.length === 4) {
+      return await handleGetAvatar(env, request, idAt(2), cors);
+    }
     if (method === 'GET' && path === '/api/public/classes') {
       return respond(await handlePublicClasses(env));
     }
@@ -2701,7 +3186,13 @@ export async function handleRequest(request, env) {
       requireRole(user, 'instructor');
       const rows = await all(env,
         `${QUAL_SELECT} WHERE q.instructor_id = ? ORDER BY q.created_at DESC`, user.id);
-      return respond([200, { items: rows.map(qualShape) }]);
+      const summary = await qualificationsSummary(env, [user.id], true);
+      const impliedItems = (summary.get(user.id) || [])
+        .filter((q) => q.implied);
+      return respond([200, {
+        items: rows.map(qualShape),
+        implied_items: impliedItems,
+      }]);
     }
     if (method === 'POST' && path === '/api/my/qualifications') {
       return respond(await handleSubmitQualification(env, user, request));
@@ -2856,6 +3347,18 @@ export async function handleRequest(request, env) {
     if (method === 'PATCH' && path === '/api/auth/profile') {
       return respond(await handleUpdateProfile(env, user, body));
     }
+    if (method === 'POST' && path === '/api/auth/profile-picture') {
+      return respond(await handleUploadProfilePicture(env, user, request));
+    }
+    if (method === 'DELETE' && path === '/api/auth/profile-picture') {
+      return respond(await handleDeleteProfilePicture(env, user, user.id));
+    }
+    if (method === 'DELETE' && seg[0] === 'api' && seg[1] === 'admin'
+        && seg[2] === 'instructors' && idAt(3)
+        && seg[4] === 'profile-picture' && seg.length === 5) {
+      requireRole(user, 'admin');
+      return respond(await handleDeleteProfilePicture(env, user, idAt(3)));
+    }
     if (method === 'GET' && path === '/api/organizations') {
       requireRole(user, 'admin', 'instructor');
       return respond(await handleListOrganizations(env, url));
@@ -3000,7 +3503,12 @@ export async function handleRequest(request, env) {
       return respond(await handleChatList(env, user, url));
     }
     if (method === 'POST' && path === '/api/chat/messages') {
-      return respond(await handleChatPost(env, user, body));
+      return respond(await handleChatPost(env, user, body, request));
+    }
+    if (method === 'GET' && seg[0] === 'api' && seg[1] === 'chat'
+        && seg[2] === 'messages' && idAt(3) && seg[4] === 'image'
+        && seg.length === 5) {
+      return await handleChatImage(env, user, idAt(3), cors);
     }
     if (method === 'PATCH' && seg[0] === 'api' && seg[1] === 'chat'
         && seg[2] === 'messages' && idAt(3) && seg.length === 4) {
