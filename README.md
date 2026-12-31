@@ -26,6 +26,13 @@ The portal lives in its own folder and talks to its own backend.
 - **Instructor directory:** admin controls whether instructors can see other
   instructors (name, what they teach, AHA/Red Cross, phone) — globally and
   per instructor.
+- **Instructor chat:** a Slack-like channel for approved instructors + admin
+  (students and pending/suspended accounts cannot access it). Replies,
+  emoji reactions, edit your own message, admin can delete any message,
+  @mentions with autocomplete (your own @name is highlighted), @all,
+  auto-linked URLs, in-app notifications with a bell/badge for mentions,
+  @all and announcements, and admin announcements pinned at the top of
+  the chat. Polls every few seconds; still free-tier only (D1 tables).
 - **Email:** certificate issued, instructor approved, class join, job assigned,
   student claim link, token requests — all queued in an email outbox and sent
   via Resend when configured. Without email configured, everything still works
@@ -182,7 +189,7 @@ Email uses Resend (resend.com, free tier available):
 ## For developers
 
 - `API-CONTRACT.md` — the exact API both sides were built to.
-- `tests/portal.test.js` — 17 automated tests (real schema on SQLite, fake
+- `tests/portal.test.js` — 23 automated tests (real schema on SQLite, fake
   D1): run `node --test "tests/*.test.js"` from the project root.
 - Local dev: `cd worker && cp .dev.vars.example .dev.vars && wrangler dev`,
   point `docs/config.js` at `http://localhost:8787`, serve `docs/`

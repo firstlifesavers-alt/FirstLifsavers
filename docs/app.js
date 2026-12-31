@@ -21,6 +21,7 @@ const USER_KEY = "fls_portal_user";
 const state = {
   token: localStorage.getItem(TOKEN_KEY) || null,
   user: null,
+  chatUnread: 0,
 };
 try {
   state.user = JSON.parse(localStorage.getItem(USER_KEY) || "null");
@@ -239,6 +240,14 @@ const ICON_PATHS = {
   x: "M6 6l12 12M18 6L6 18",
   chevron: "M9 6l6 6-6 6",
   book: "M5 3h14v18H5zM5 17h14",
+  chat: "M21 12a8 8 0 0 1-8 8H4l-1 1V12a8 8 0 0 1 8-8h2a8 8 0 0 1 8 8ZM8 11h8M8 14h5",
+  bell: "M18 9a6 6 0 1 0-12 0c0 6-2 7-2 7h16s-2-1-2-7ZM10 20a2.2 2.2 0 0 0 4 0",
+  reply: "M9 17l-5-5 5-5M4 12h9a7 7 0 0 1 7 7v1",
+  smile: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM8.5 14a4.5 4.5 0 0 0 7 0M9 9h.01M15 9h.01",
+  megaphone: "M3 11v3l4 1 2 5h2l-1.8-5.2L21 18V5L7 10H3zM21 9a4 4 0 0 1 0 5",
+  send: "M22 2 11 13M22 2l-7 20-4-9-9-4z",
+  edit: "M17 3a2.8 2.8 0 1 1 4 4L8 20l-5 1 1-5z",
+  trash: "M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14M10 11v6M14 11v6",
 };
 function icon(name, cls) {
   return '<svg class="icon ' + esc(cls || "") + '" viewBox="0 0 24 24" fill="none" ' +
@@ -330,7 +339,7 @@ function bindForm(form, handler) {
     ev.preventDefault();
     const alertBox = form.querySelector(".alert");
     const btn = form.querySelector('button[type="submit"]');
-    const btnText = btn ? btn.textContent : "";
+    const btnText = btn ? btn.innerHTML : "";
     if (btn) { btn.disabled = true; btn.textContent = "Working…"; }
     try {
       const message = await handler(form);
@@ -342,7 +351,7 @@ function bindForm(form, handler) {
     } finally {
       if (btn && document.body.contains(btn)) {
         btn.disabled = false;
-        btn.textContent = btnText;
+        btn.innerHTML = btnText;
       }
     }
   });
@@ -374,8 +383,9 @@ function navItemsFor(user) {
     return [
       { href: "#/dashboard", label: "Dashboard", short: "Home", icon: "home", group: "Overview", tab: true },
       { href: "#/issue", label: "Issue certificate", short: "Issue", icon: "award", group: "Instructor", tab: true },
-      { href: "#/students", label: "My students", short: "Students", icon: "users", group: "Instructor", tab: true },
+      { href: "#/chat", label: "Instructor chat", short: "Chat", icon: "chat", group: "Instructor", tab: true, badge: true },
       { href: "#/classes", label: "My classes", short: "Classes", icon: "calendar", group: "Instructor", tab: true },
+      { href: "#/students", label: "My students", icon: "users", group: "Instructor" },
       { href: "#/certificates", label: "My certificates", icon: "cert", group: "Instructor" },
       { href: "#/my/qualifications", label: "My qualifications", icon: "badge", group: "Instructor" },
       { href: "#/directory", label: "Directory", icon: "book", group: "Instructor" },
@@ -391,8 +401,9 @@ function navItemsFor(user) {
     return [
       { href: "#/dashboard", label: "Dashboard", short: "Home", icon: "home", group: "Overview", tab: true },
       { href: "#/issue", label: "Issue certificate", short: "Issue", icon: "award", group: "Instructor", tab: true },
-      { href: "#/students", label: "My students", short: "Students", icon: "users", group: "Instructor", tab: true },
+      { href: "#/chat", label: "Instructor chat", short: "Chat", icon: "chat", group: "Instructor", tab: true, badge: true },
       { href: "#/classes", label: "My classes", short: "Classes", icon: "calendar", group: "Instructor", tab: true },
+      { href: "#/students", label: "My students", icon: "users", group: "Instructor" },
       { href: "#/certificates", label: "Certificates", icon: "cert", group: "Instructor" },
       { href: "#/my/qualifications", label: "Qualifications", icon: "badge", group: "Instructor" },
       { href: "#/jobs", label: "Jobs", icon: "briefcase", group: "Instructor" },
@@ -436,7 +447,10 @@ function groupedNavHtml(user, currentPath, linkClass) {
         const active = isNavActive(currentPath, item);
         return '<a class="' + linkClass + (active ? " active" : "") + '" href="' +
           esc(item.href) + '"' + (active ? ' aria-current="page"' : "") + ">" +
-          icon(item.icon) + "<span>" + esc(item.label) + "</span></a>";
+          icon(item.icon) + "<span>" + esc(item.label) + "</span>" +
+          (item.badge
+            ? '<span class="nav-badge" data-chat-badge hidden></span>' : "") +
+          "</a>";
       }).join("") + "</div>";
   }).join("");
 }
@@ -485,11 +499,15 @@ function renderShell(currentPath) {
   const bottomTabs = tabs.map(function (item) {
     const active = isNavActive(currentPath, item);
     return '<a class="tab-item' + (active ? " active" : "") + '" href="' + esc(item.href) + '"' +
-      (active ? ' aria-current="page"' : "") + ">" + icon(item.icon) +
-      "<span>" + esc(item.short || item.label) + "</span></a>";
+      (active ? ' aria-current="page"' : "") + ">" +
+      '<span class="tab-icon-wrap">' + icon(item.icon) +
+      (item.badge ? '<span class="nav-badge tab-badge" data-chat-badge hidden></span>' : "") +
+      "</span><span>" + esc(item.short || item.label) + "</span></a>";
   }).join("") + (showMore
     ? '<button type="button" class="tab-item" id="more-btn" aria-haspopup="true" ' +
-      'aria-expanded="false">' + icon("menu") + "<span>More</span></button>"
+      'aria-expanded="false"><span class="tab-icon-wrap">' + icon("menu") +
+      '<span class="nav-badge-dot" data-chat-badge-dot hidden></span></span>' +
+      "<span>More</span></button>"
     : "");
 
   app.innerHTML =
@@ -499,12 +517,21 @@ function renderShell(currentPath) {
       '<nav class="sidebar-nav" aria-label="Main">' +
         groupedNavHtml(user, currentPath, "side-link") +
       "</nav>" +
-      '<div class="sidebar-foot">' + userCardHtml(user) + "</div>" +
+      '<div class="sidebar-foot">' + (user.role !== "student"
+          ? '<a class="side-link notifications-link" href="#/chat?notifications=1">' +
+            icon("bell") + "<span>Notifications</span>" +
+            '<span class="nav-badge" data-chat-badge hidden></span></a>'
+          : "") + userCardHtml(user) + "</div>" +
     "</aside>" +
     // Mobile/tablet: compact top app bar.
     '<header class="topbar no-print">' +
       brandHtml("#/dashboard") +
       '<div class="topbar-actions">' +
+        (user.role !== "student"
+          ? '<a class="icon-btn chat-bell" href="#/chat?notifications=1" ' +
+            'aria-label="Chat notifications" title="Chat notifications">' +
+            icon("bell") + '<span class="nav-badge" data-chat-badge hidden></span></a>'
+          : "") +
         '<span class="avatar" aria-hidden="true">' + esc(initials(user.name)) + "</span>" +
         '<button type="button" class="icon-btn logout-btn" aria-label="Log out" title="Log out">' +
           icon("logout") + "</button>" +
@@ -525,7 +552,11 @@ function renderShell(currentPath) {
       '<nav class="drawer-nav" aria-label="All sections">' +
         groupedNavHtml(user, currentPath, "side-link") +
       "</nav>" +
-      '<div class="drawer-foot">' + userCardHtml(user) + "</div>" +
+      '<div class="drawer-foot">' + (user.role !== "student"
+          ? '<a class="side-link notifications-link" href="#/chat?notifications=1">' +
+            icon("bell") + "<span>Notifications</span>" +
+            '<span class="nav-badge" data-chat-badge hidden></span></a>'
+          : "") + userCardHtml(user) + "</div>" +
     "</div>";
 
   document.querySelectorAll(".logout-btn").forEach(function (btn) {
@@ -561,6 +592,8 @@ function renderShell(currentPath) {
   drawer.addEventListener("keydown", function (ev) {
     if (ev.key === "Escape") setDrawer(false);
   });
+  setChatBadge(state.chatUnread || 0);
+  refreshChatBadge();
 }
 
 /* Portal home helpers: greeting banner + quick-action cards. */
@@ -620,6 +653,7 @@ const ROUTES = [
   { pattern: /^\/my\/qualifications$/, handler: viewMyQualifications, roles: ["instructor", "admin"] },
   { pattern: /^\/tokens$/, handler: viewTokens, roles: ["instructor"] },
   { pattern: /^\/directory$/, handler: viewDirectory, roles: ["instructor", "admin"] },
+  { pattern: /^\/chat$/, handler: viewChat, roles: ["instructor", "admin"] },
   { pattern: /^\/issue$/, handler: viewIssueCertificate, roles: ["instructor", "admin"] },
   { pattern: /^\/students$/, handler: viewStudents, roles: ["instructor", "admin"] },
   { pattern: /^\/students\/([^/]+)$/, handler: viewStudentDetail, roles: ["instructor", "admin"] },
@@ -642,6 +676,7 @@ let routeSeq = 0; // guards against slow views overwriting a newer navigation
 
 async function route() {
   const seq = ++routeSeq;
+  stopChatPolling();
   const parsed = parseHash();
   const path = parsed.path;
 
@@ -987,6 +1022,7 @@ async function viewAdminDashboard(seq) {
       { href: "#/certificates?filter=expiring30", label: "Expiring soon", desc: "Renewals coming due", icon: "clock" },
       { href: "#/admin/qualifications?status=pending", label: "Approvals", desc: "Instructor qualification proofs", icon: "badge" },
       { href: "#/jobs", label: "Jobs", desc: "Classes that need an instructor", icon: "briefcase" },
+      { href: "#/chat", label: "Instructor chat", desc: "Chat, mentions and announcements", icon: "chat" },
     ]) +
     '<div class="grid stats">' +
       statCard("Pending instructors", c.pending_instructors, "#/admin/instructors?status=pending", true) +
@@ -1025,6 +1061,7 @@ async function viewInstructorDashboard(seq) {
       { href: "#/students", label: "My students", desc: "Students, notes and certificates", icon: "users" },
       { href: "#/classes", label: "My classes", desc: "Classes and sign-ups", icon: "calendar" },
       { href: "#/certificates?filter=expiring30", label: "Expiring soon", desc: "Renewals coming due", icon: "clock" },
+      { href: "#/chat", label: "Instructor chat", desc: "Chat, mentions and announcements", icon: "chat" },
     ]) +
     '<div class="grid stats">' +
       statCard(tokens.mode === "tokens" ? "Token balance" : "Certificate mode",
@@ -2429,6 +2466,555 @@ async function viewJobs(params, query, seq) {
   });
 }
 
+/* --------------------------- Instructor chat ----------------------------- */
+/* Slack-like channel: replies, reactions, @mentions/@all, links, edit own,
+   admin deletes any + announcements, in-app notifications with badge. */
+
+const CHAT_EMOJIS = ["👍", "❤️", "😂", "🎉", "👏", "🙏", "🔥", "✅"];
+let chatPollTimer = null;
+let chatState = null;
+
+function stopChatPolling() {
+  if (chatPollTimer) { clearInterval(chatPollTimer); chatPollTimer = null; }
+  chatState = null;
+}
+
+function chatTime(iso) {
+  const d = new Date(iso);
+  if (isNaN(d)) return "";
+  const today = new Date();
+  const sameDay = d.toDateString() === today.toDateString();
+  const time = d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  return sameDay ? time
+    : d.toLocaleDateString(undefined, { month: "short", day: "numeric" }) + ", " + time;
+}
+
+function chatMessageHtml(msg) {
+  const meHandle = chatState ? chatState.meHandle : null;
+  const announcement = msg.is_announcement && !msg.deleted;
+  let html = '<article class="chat-msg' + (announcement ? " chat-announcement" : "") +
+    (msg.mine ? " mine" : "") + '" id="chat-msg-' + msg.id + '" data-msg-id="' + msg.id + '">';
+  html += '<span class="avatar chat-avatar" aria-hidden="true">' +
+    esc(initials(msg.author.name)) + "</span>";
+  html += '<div class="chat-msg-main">';
+  html += '<div class="chat-msg-head"><strong>' + esc(msg.author.name) + "</strong>";
+  if (msg.author.handle) {
+    html += ' <span class="chat-handle">@' + esc(msg.author.handle) + "</span>";
+  }
+  if (msg.author.role === "admin") html += ' <span class="badge navy">Admin</span>';
+  if (announcement) {
+    html += ' <span class="badge red">' + icon("megaphone") + " Announcement</span>";
+  }
+  html += ' <time class="chat-time">' + esc(chatTime(msg.created_at)) + "</time>";
+  if (msg.edited_at && !msg.deleted) html += ' <span class="chat-edited">(edited)</span>';
+  html += "</div>";
+
+  if (msg.parent) {
+    html += '<button type="button" class="chat-quote" data-jump="' + msg.parent.id + '">' +
+      "<strong>" + esc(msg.parent.author_name || "Instructor") + "</strong> " +
+      esc(msg.parent.deleted ? "Message deleted"
+        : String(msg.parent.body || "").slice(0, 120)) + "</button>";
+  }
+
+  if (msg.deleted) {
+    html += '<p class="chat-body chat-deleted">This message was deleted.</p>';
+  } else {
+    html += '<div class="chat-body">' +
+      window.renderChatBody(msg.body, msg.mentions, meHandle) + "</div>";
+    if (msg.reactions && msg.reactions.length) {
+      html += '<div class="chat-reactions">' + msg.reactions.map(function (r) {
+        return '<button type="button" class="reaction-chip' + (r.mine ? " mine" : "") +
+          '" data-react="' + esc(r.emoji) + '" data-msg="' + msg.id +
+          '" title="' + esc(r.names.join(", ")) + '">' +
+          esc(r.emoji) + " " + r.count + "</button>";
+      }).join("") + "</div>";
+    }
+    html += '<div class="chat-actions">' +
+      '<button type="button" data-act="react" data-msg="' + msg.id + '">' +
+        icon("smile") + "React</button>" +
+      '<button type="button" data-act="reply" data-msg="' + msg.id + '">' +
+        icon("reply") + "Reply</button>" +
+      (msg.mine
+        ? '<button type="button" data-act="edit" data-msg="' + msg.id + '">' +
+            icon("edit") + "Edit</button>"
+        : "") +
+      (msg.mine || (state.user && state.user.role === "admin")
+        ? '<button type="button" data-act="delete" data-msg="' + msg.id + '">' +
+            icon("trash") + "Delete</button>"
+        : "") +
+      "</div>";
+    html += '<div class="emoji-picker" id="emoji-' + msg.id + '" hidden>' +
+      CHAT_EMOJIS.map(function (e) {
+        return '<button type="button" data-react="' + esc(e) + '" data-msg="' +
+          msg.id + '" aria-label="React ' + esc(e) + '">' + esc(e) + "</button>";
+      }).join("") + "</div>";
+  }
+  html += "</div></article>";
+  return html;
+}
+
+function chatScrollEl() { return document.getElementById("chat-scroll"); }
+function chatNearBottom() {
+  const el = chatScrollEl();
+  if (!el) return true;
+  return el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+}
+function chatScrollToBottom() {
+  const el = chatScrollEl();
+  if (el) el.scrollTop = el.scrollHeight;
+}
+function chatFlashMessage(id) {
+  const el = document.getElementById("chat-msg-" + id);
+  if (!el) return false;
+  el.scrollIntoView({ block: "center", behavior: "smooth" });
+  el.classList.add("chat-flash");
+  setTimeout(function () { el.classList.remove("chat-flash"); }, 2200);
+  return true;
+}
+
+function renderChatMessages(keepScroll) {
+  const list = document.getElementById("chat-list");
+  if (!list || !chatState) return;
+  const el = chatScrollEl();
+  const prevTop = el ? el.scrollTop : 0;
+  const prevHeight = el ? el.scrollHeight : 0;
+  const msgs = [...chatState.messages.values()].sort(function (a, b) { return a.id - b.id; });
+  list.innerHTML = msgs.length
+    ? msgs.map(chatMessageHtml).join("")
+    : '<div class="empty"><h2>No messages yet</h2><p>Say hello to your fellow instructors below. Use @name to mention someone, or @all for everyone.</p></div>';
+  const olderBtn = document.getElementById("chat-older");
+  if (olderBtn) olderBtn.hidden = !chatState.hasMoreOlder;
+  if (keepScroll === "bottom") chatScrollToBottom();
+  else if (keepScroll === "preserve" && el) {
+    el.scrollTop = prevTop + (el.scrollHeight - prevHeight);
+  }
+  wireChatActions();
+}
+
+function mergeChatMessages(items) {
+  let added = 0;
+  (items || []).forEach(function (msg) {
+    if (!chatState.messages.has(msg.id)) added++;
+    chatState.messages.set(msg.id, msg);
+    if (msg.id > chatState.lastId) chatState.lastId = msg.id;
+  });
+  return added;
+}
+
+async function refreshChatBadge() {
+  if (!state.user || state.user.role === "student") return;
+  try {
+    const data = await api("/api/chat/unread-count");
+    setChatBadge(data.unread_count || 0);
+  } catch (e) { /* badge is best-effort */ }
+}
+function setChatBadge(count) {
+  state.chatUnread = count;
+  document.querySelectorAll("[data-chat-badge]").forEach(function (el) {
+    el.textContent = count > 99 ? "99+" : String(count);
+    el.hidden = !count;
+  });
+  document.querySelectorAll("[data-chat-badge-dot]").forEach(function (el) {
+    el.hidden = !count;
+  });
+}
+
+function wireChatActions() {
+  const list = document.getElementById("chat-list");
+  if (!list) return;
+  list.querySelectorAll("[data-jump]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      jumpToChatMessage(Number(btn.dataset.jump));
+    });
+  });
+  list.querySelectorAll("[data-react]").forEach(function (btn) {
+    btn.addEventListener("click", async function () {
+      try {
+        const data = await api(
+          "/api/chat/messages/" + btn.dataset.msg + "/reactions",
+          { method: "POST", body: { emoji: btn.dataset.react } });
+        mergeChatMessages([data.item]);
+        renderChatMessages("preserve-pos");
+      } catch (err) { window.alert(err.message); }
+    });
+  });
+  list.querySelectorAll("[data-act]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      const id = Number(btn.dataset.msg);
+      const msg = chatState.messages.get(id);
+      if (!msg) return;
+      if (btn.dataset.act === "react") {
+        const picker = document.getElementById("emoji-" + id);
+        const wasHidden = picker.hidden;
+        document.querySelectorAll(".emoji-picker").forEach(function (p) { p.hidden = true; });
+        picker.hidden = !wasHidden;
+      } else if (btn.dataset.act === "reply") {
+        chatState.replyTo = msg;
+        renderReplyBar();
+        document.getElementById("chat-input").focus();
+      } else if (btn.dataset.act === "edit") {
+        startEditMessage(msg);
+      } else if (btn.dataset.act === "delete") {
+        if (!confirmAction(msg.mine
+          ? "Delete your message?"
+          : "Delete this instructor's message? (Admin)")) return;
+        actAndRefreshChat(async function () {
+          const data = await api("/api/chat/messages/" + id, { method: "DELETE" });
+          mergeChatMessages([data.item]);
+        });
+      }
+    });
+  });
+}
+
+async function actAndRefreshChat(fn) {
+  try {
+    await fn();
+    renderChatMessages("preserve-pos");
+  } catch (err) { window.alert(err.message || "Something went wrong."); }
+}
+
+function startEditMessage(msg) {
+  const article = document.getElementById("chat-msg-" + msg.id);
+  if (!article) return;
+  const bodyEl = article.querySelector(".chat-body");
+  const original = bodyEl.innerHTML;
+  bodyEl.innerHTML =
+    '<textarea class="chat-edit-input" rows="3" maxlength="2000">' +
+    esc(msg.body) + "</textarea>" +
+    '<div class="btn-row" style="margin-top:.45rem">' +
+    '<button type="button" class="btn small" data-edit-save>Save</button>' +
+    '<button type="button" class="btn small ghost" data-edit-cancel>Cancel</button></div>';
+  const input = bodyEl.querySelector(".chat-edit-input");
+  input.focus();
+  input.setSelectionRange(input.value.length, input.value.length);
+  bodyEl.querySelector("[data-edit-cancel]").addEventListener("click", function () {
+    bodyEl.innerHTML = original;
+  });
+  bodyEl.querySelector("[data-edit-save]").addEventListener("click", async function () {
+    const text = input.value.trim();
+    if (!text) { window.alert("Message cannot be empty."); return; }
+    await actAndRefreshChat(async function () {
+      const data = await api("/api/chat/messages/" + msg.id,
+        { method: "PATCH", body: { body: text } });
+      mergeChatMessages([data.item]);
+    });
+  });
+}
+
+function renderReplyBar() {
+  const bar = document.getElementById("chat-reply-bar");
+  if (!bar) return;
+  if (!chatState.replyTo) { bar.hidden = true; bar.innerHTML = ""; return; }
+  const msg = chatState.replyTo;
+  bar.hidden = false;
+  bar.innerHTML = "<span>Replying to <strong>" + esc(msg.author.name) + "</strong>: " +
+    esc(String(msg.body || "").slice(0, 90)) + "</span>" +
+    '<button type="button" class="icon-btn" id="chat-reply-cancel" aria-label="Cancel reply">' +
+    icon("x") + "</button>";
+  document.getElementById("chat-reply-cancel").addEventListener("click", function () {
+    chatState.replyTo = null;
+    renderReplyBar();
+  });
+}
+
+async function jumpToChatMessage(id) {
+  if (chatFlashMessage(id)) return;
+  try {
+    const data = await api("/api/chat/messages?around_id=" + id + "&limit=50");
+    mergeChatMessages(data.items);
+    chatState.hasMoreOlder = true;
+    renderChatMessages("preserve-pos");
+    chatFlashMessage(id);
+  } catch (err) { window.alert(err.message); }
+}
+
+async function pollChat() {
+  if (!chatState || !document.getElementById("chat-list")) return;
+  try {
+    const wasNearBottom = chatNearBottom();
+    const data = await api("/api/chat/messages?limit=50");
+    const added = mergeChatMessages(data.items);
+    chatState.meHandle = data.me_handle || chatState.meHandle;
+    renderPinnedAnnouncement(data.pinned_announcement);
+    setChatBadge(data.unread_notifications || 0);
+    if (added > 0 && !wasNearBottom) {
+      const pill = document.getElementById("chat-new-pill");
+      if (pill) pill.hidden = false;
+      renderChatMessages("preserve-pos");
+    } else {
+      renderChatMessages(wasNearBottom ? "bottom" : "preserve-pos");
+    }
+  } catch (e) { /* keep polling; transient network errors are fine */ }
+}
+
+function renderPinnedAnnouncement(pinned) {
+  const slot = document.getElementById("chat-pinned");
+  if (!slot) return;
+  if (!pinned) { slot.innerHTML = ""; slot.hidden = true; return; }
+  slot.hidden = false;
+  slot.innerHTML = '<div class="chat-pinned-inner">' + icon("megaphone") +
+    "<div><strong>Announcement</strong> <span class=\"muted small\">" +
+    esc(pinned.author.name) + " · " + esc(chatTime(pinned.created_at)) + "</span>" +
+    '<div class="chat-body">' +
+    window.renderChatBody(pinned.body, pinned.mentions,
+      chatState ? chatState.meHandle : null) + "</div></div>" +
+    '<button type="button" class="btn small ghost" data-pinned-jump="' + pinned.id +
+    '">View</button></div>';
+  const btn = slot.querySelector("[data-pinned-jump]");
+  if (btn) btn.addEventListener("click", function () {
+    jumpToChatMessage(pinned.id);
+  });
+}
+
+async function openNotifications() {
+  const panel = document.getElementById("chat-notifications");
+  if (!panel) return;
+  panel.hidden = false;
+  const listEl = document.getElementById("chat-notifications-list");
+  listEl.innerHTML = loadingHtml();
+  try {
+    const data = await api("/api/chat/notifications?limit=50");
+    setChatBadge(data.unread_count || 0);
+    if (!data.items.length) {
+      listEl.innerHTML = '<p class="muted" style="padding:1rem">No notifications yet. ' +
+        "You'll see @mentions, @all messages and announcements here.</p>";
+      return;
+    }
+    listEl.innerHTML = data.items.map(function (n) {
+      const label = n.type === "announcement" ? "Announcement"
+        : n.type === "all" ? "@all mention" : "Mentioned you";
+      return '<button type="button" class="chat-notification' + (n.read ? "" : " unread") +
+        '" data-notification="' + n.id + '" data-message="' + n.message_id + '">' +
+        '<span class="chat-notification-top"><strong>' + esc(label) + "</strong>" +
+        '<span class="muted small">' + esc(chatTime(n.created_at)) + "</span></span>" +
+        "<span>" + esc(n.actor_name || "Instructor") + ": " +
+        esc(n.snippet || "Message deleted") + "</span></button>";
+    }).join("");
+    listEl.querySelectorAll("[data-notification]").forEach(function (btn) {
+      btn.addEventListener("click", async function () {
+        panel.hidden = true;
+        try {
+          const res = await api("/api/chat/notifications/read",
+            { method: "POST", body: { ids: [Number(btn.dataset.notification)] } });
+          setChatBadge(res.unread_count || 0);
+        } catch (e) { /* still jump */ }
+        jumpToChatMessage(Number(btn.dataset.message));
+      });
+    });
+  } catch (err) {
+    listEl.innerHTML = '<div class="alert error">' + esc(err.message) + "</div>";
+  }
+}
+
+async function viewChat(params, query, seq) {
+  stopChatPolling();
+  setLoading();
+  const [membersData, data] = await Promise.all([
+    api("/api/chat/members"),
+    api("/api/chat/messages?limit=50"),
+  ]);
+  if (!stillCurrent(seq)) return;
+  chatState = {
+    messages: new Map(),
+    members: membersData.items || [],
+    meHandle: data.me_handle || membersData.me_handle || null,
+    hasMoreOlder: !!data.has_more_older,
+    lastId: 0,
+    replyTo: null,
+    announce: false,
+  };
+  mergeChatMessages(data.items);
+  setChatBadge(data.unread_notifications || 0);
+  const isAdmin = state.user.role === "admin";
+
+  setView(
+    '<section class="chat-shell card">' +
+      '<div class="chat-head">' +
+        "<div><h1>Instructor chat</h1>" +
+        '<p class="muted small">All instructors + admin · you are @' +
+          esc(chatState.meHandle || "") + "</p></div>" +
+        '<button type="button" class="icon-btn chat-bell" id="chat-bell" ' +
+          'aria-label="Notifications" title="Notifications">' + icon("bell") +
+          '<span class="nav-badge" data-chat-badge hidden></span></button>' +
+      "</div>" +
+      '<div id="chat-pinned" class="chat-pinned" hidden></div>' +
+      '<div class="chat-scroll" id="chat-scroll">' +
+        '<button type="button" class="btn small ghost chat-older" id="chat-older">' +
+          "Load older messages</button>" +
+        '<div id="chat-list" aria-live="polite"></div>' +
+      "</div>" +
+      '<button type="button" id="chat-new-pill" class="chat-new-pill" hidden>' +
+        "New messages ↓</button>" +
+      '<div id="chat-reply-bar" class="chat-reply-bar" hidden></div>' +
+      '<form id="chat-form" class="chat-composer">' +
+        '<div class="chat-mention-box" id="chat-mention-box" hidden></div>' +
+        '<textarea id="chat-input" rows="2" maxlength="2000" ' +
+          'placeholder="Message instructors… @name or @all to mention" ' +
+          'aria-label="Message instructors"></textarea>' +
+        '<div class="chat-composer-row">' +
+          (isAdmin
+            ? '<label class="checkbox-row chat-announce-toggle">' +
+              '<input type="checkbox" id="chat-announce"> ' + icon("megaphone") +
+              " Announcement</label>"
+            : '<span class="muted small">Enter to send · Shift+Enter for new line</span>') +
+          '<button type="submit" class="btn chat-send" id="chat-send">' +
+            icon("send") + "Send</button>" +
+        "</div>" +
+        '<div class="alert" role="alert"></div>' +
+      "</form>" +
+      '<div id="chat-notifications" class="chat-notifications" hidden>' +
+        '<div class="chat-notifications-head"><h2>Notifications</h2>' +
+        '<span class="btn-row">' +
+        '<button type="button" class="btn small ghost" id="chat-notifications-read-all">' +
+          "Mark all read</button>" +
+        '<button type="button" class="icon-btn" id="chat-notifications-close" ' +
+          'aria-label="Close notifications">' + icon("x") + "</button></span></div>" +
+        '<div id="chat-notifications-list"></div>' +
+      "</div>" +
+    "</section>");
+
+  renderPinnedAnnouncement(data.pinned_announcement);
+  renderChatMessages("bottom");
+  setChatBadge(data.unread_notifications || 0);
+
+  document.getElementById("chat-bell").addEventListener("click", openNotifications);
+  document.getElementById("chat-notifications-close")
+    .addEventListener("click", function () {
+      document.getElementById("chat-notifications").hidden = true;
+    });
+  document.getElementById("chat-notifications-read-all")
+    .addEventListener("click", async function () {
+      try {
+        const res = await api("/api/chat/notifications/read",
+          { method: "POST", body: { all: true } });
+        setChatBadge(res.unread_count || 0);
+        openNotifications();
+      } catch (err) { window.alert(err.message); }
+    });
+  document.getElementById("chat-new-pill").addEventListener("click", function () {
+    this.hidden = true;
+    chatScrollToBottom();
+  });
+  document.getElementById("chat-older").addEventListener("click", async function () {
+    const msgs = [...chatState.messages.values()].sort(function (a, b) { return a.id - b.id; });
+    if (!msgs.length) return;
+    this.disabled = true;
+    try {
+      const older = await api(
+        "/api/chat/messages?before_id=" + msgs[0].id + "&limit=50");
+      mergeChatMessages(older.items);
+      chatState.hasMoreOlder = !!older.has_more_older;
+      renderChatMessages("preserve");
+    } catch (err) { window.alert(err.message); }
+    this.disabled = false;
+  });
+
+  const input = document.getElementById("chat-input");
+  const mentionBox = document.getElementById("chat-mention-box");
+  let mentionChoices = [];
+  let mentionIndex = 0;
+
+  function closeMentions() { mentionBox.hidden = true; mentionChoices = []; }
+  function currentMentionQuery() {
+    const upto = input.value.slice(0, input.selectionStart);
+    const m = upto.match(/(^|[^\w@])@([a-zA-Z0-9_-]*)$/);
+    return m ? m[2].toLowerCase() : null;
+  }
+  function showMentions() {
+    const q = currentMentionQuery();
+    if (q === null) { closeMentions(); return; }
+    const all = [{ handle: "all", name: "Everyone", role: "" }]
+      .concat(chatState.members);
+    mentionChoices = all.filter(function (m) {
+      return m.handle.toLowerCase().startsWith(q) ||
+        m.name.toLowerCase().includes(q);
+    }).slice(0, 8);
+    if (!mentionChoices.length) { closeMentions(); return; }
+    mentionIndex = 0;
+    mentionBox.innerHTML = mentionChoices.map(function (m, i) {
+      return '<button type="button" class="chat-mention-choice' +
+        (i === mentionIndex ? " active" : "") + '" data-handle="' + esc(m.handle) + '">' +
+        "<strong>@" + esc(m.handle) + "</strong><span>" + esc(m.name) +
+        (m.role ? " · " + esc(m.role) : "") + "</span></button>";
+    }).join("");
+    mentionBox.hidden = false;
+    mentionBox.querySelectorAll("[data-handle]").forEach(function (btn) {
+      btn.addEventListener("mousedown", function (ev) {
+        ev.preventDefault();
+        pickMention(btn.dataset.handle);
+      });
+    });
+  }
+  function pickMention(handle) {
+    const start = input.selectionStart;
+    const upto = input.value.slice(0, start);
+    const replaced = upto.replace(/@([a-zA-Z0-9_-]*)$/, "@" + handle + " ");
+    input.value = replaced + input.value.slice(start);
+    const pos = replaced.length;
+    input.focus();
+    input.setSelectionRange(pos, pos);
+    closeMentions();
+  }
+  input.addEventListener("input", showMentions);
+  input.addEventListener("keydown", function (ev) {
+    if (!mentionBox.hidden && mentionChoices.length) {
+      if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+        ev.preventDefault();
+        mentionIndex = (mentionIndex +
+          (ev.key === "ArrowDown" ? 1 : -1) + mentionChoices.length) %
+          mentionChoices.length;
+        mentionBox.querySelectorAll(".chat-mention-choice").forEach(function (el, i) {
+          el.classList.toggle("active", i === mentionIndex);
+        });
+        return;
+      }
+      if (ev.key === "Enter" || ev.key === "Tab") {
+        ev.preventDefault();
+        pickMention(mentionChoices[mentionIndex].handle);
+        return;
+      }
+      if (ev.key === "Escape") { closeMentions(); return; }
+    }
+    if (ev.key === "Enter" && !ev.shiftKey) {
+      ev.preventDefault();
+      document.getElementById("chat-form").requestSubmit();
+    }
+  });
+  input.addEventListener("blur", function () {
+    setTimeout(closeMentions, 150);
+  });
+
+  bindForm(document.getElementById("chat-form"), async function () {
+    const text = input.value.trim();
+    if (!text) return;
+    const announceBox = document.getElementById("chat-announce");
+    const data2 = await api("/api/chat/messages", {
+      method: "POST",
+      body: {
+        body: text,
+        parent_id: chatState.replyTo ? chatState.replyTo.id : undefined,
+        announcement: announceBox ? announceBox.checked : false,
+      },
+    });
+    mergeChatMessages([data2.item]);
+    input.value = "";
+    if (announceBox) announceBox.checked = false;
+    chatState.replyTo = null;
+    renderReplyBar();
+    closeMentions();
+    renderChatMessages("bottom");
+    if (data2.item.is_announcement) renderPinnedAnnouncement(data2.item);
+    input.focus();
+  });
+
+  chatPollTimer = setInterval(pollChat, 5000);
+  if (query.get("notifications") === "1") openNotifications();
+  const jumpId = Number(query.get("message"));
+  if (jumpId) jumpToChatMessage(jumpId);
+}
+
 /* ---------------------------------- Boot --------------------------------- */
 
 route();
+setInterval(refreshChatBadge, 30000);

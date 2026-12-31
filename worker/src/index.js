@@ -1767,6 +1767,436 @@ async function handleProcessEmails(env) {
   return [200, { sent, failed, skipped: 0 }];
 }
 
+// ------------------------------------------------------------ instructor chat
+// One shared channel for approved (active) instructors + admin. Students and
+// pending/suspended/rejected accounts cannot access it (authenticate() already
+// blocks non-active accounts; requireChatUser blocks students).
+
+const CHAT_MAX_BODY = 2000;
+const CHAT_EMOJIS = ['👍', '❤️', '😂', '🎉', '👏', '🙏', '🔥', '✅'];
+
+function requireChatUser(user) {
+  if (!isInstructor(user)) fail(403, 'Instructor chat is for instructors only');
+}
+
+function chatHandleBase(name) {
+  const base = String(name || 'instructor').toLowerCase()
+    .normalize('NFKD').replace(/[̀-ͯ]/g, '')
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 30);
+  return base || 'instructor';
+}
+
+/** Ensure every active instructor/admin has a stable unique @handle. */
+async function ensureChatMembers(env) {
+  const users = await all(env,
+    `SELECT id, name FROM users
+      WHERE role IN ('admin', 'instructor') AND status = 'active'
+      ORDER BY id`);
+  const existing = await all(env, 'SELECT user_id, handle FROM chat_members');
+  const byUser = new Map(existing.map((r) => [r.user_id, r.handle]));
+  const taken = new Set(existing.map((r) => String(r.handle).toLowerCase()));
+  taken.add('all');
+  for (const u of users) {
+    if (byUser.has(u.id)) continue;
+    let handle = chatHandleBase(u.name);
+    if (taken.has(handle)) handle = `${handle}-${u.id}`;
+    while (taken.has(handle)) handle = `${handle}-${u.id}`;
+    await run(env,
+      'INSERT OR IGNORE INTO chat_members (user_id, handle, created_at) VALUES (?, ?, ?)',
+      u.id, handle, nowIso());
+    const row = await one(env,
+      'SELECT handle FROM chat_members WHERE user_id = ?', u.id);
+    if (row) {
+      byUser.set(u.id, row.handle);
+      taken.add(String(row.handle).toLowerCase());
+    }
+  }
+  return users;
+}
+
+async function chatMembers(env, me) {
+  await ensureChatMembers(env);
+  const rows = await all(env,
+    `SELECT u.id, u.name, u.role, m.handle
+       FROM users u JOIN chat_members m ON m.user_id = u.id
+      WHERE u.role IN ('admin', 'instructor') AND u.status = 'active'
+      ORDER BY CASE u.role WHEN 'admin' THEN 0 ELSE 1 END, u.name COLLATE NOCASE`);
+  return rows.map((r) => ({
+    id: r.id, name: r.name, role: r.role, handle: r.handle,
+    is_me: !!me && r.id === me.id,
+  }));
+}
+
+/** Parse @mentions server-side against real member handles (never trust client). */
+function parseMentions(body, members) {
+  const byHandle = new Map(members.map((m) => [m.handle.toLowerCase(), m]));
+  const mentioned = new Map();
+  let mentionAll = false;
+  const re = /(^|[^\w@])@([a-zA-Z0-9][a-zA-Z0-9_-]*)/g;
+  let match;
+  while ((match = re.exec(body)) !== null) {
+    const handle = match[2].toLowerCase();
+    if (handle === 'all') { mentionAll = true; continue; }
+    const member = byHandle.get(handle);
+    if (member) mentioned.set(member.id, member);
+  }
+  return { mentioned: [...mentioned.values()], mentionAll };
+}
+
+async function notifyChat(env, { messageId, author, members, mentioned, mentionAll, announcement }) {
+  // One notification per person per message; announcement > mention > @all.
+  const targets = new Map(); // userId -> type
+  if (mentionAll) {
+    for (const m of members) targets.set(m.id, 'all');
+  }
+  for (const m of mentioned) targets.set(m.id, 'mention');
+  if (announcement) {
+    for (const m of members) {
+      if (m.role === 'instructor') targets.set(m.id, 'announcement');
+    }
+  }
+  targets.delete(author.id); // never notify yourself
+  const ts = nowIso();
+  for (const [userId, type] of targets) {
+    await run(env,
+      `INSERT OR IGNORE INTO chat_notifications
+         (user_id, message_id, actor_id, type, created_at)
+       VALUES (?, ?, ?, ?, ?)`,
+      userId, messageId, author.id, type, ts);
+  }
+}
+
+async function chatMessageShapes(env, rows, me) {
+  if (!rows.length) return [];
+  const ids = rows.map((r) => r.id);
+  const placeholders = ids.map(() => '?').join(',');
+  const mentionRows = await all(env,
+    `SELECT cm.message_id, cm.user_id, u.name, m.handle
+       FROM chat_mentions cm
+       JOIN users u ON u.id = cm.user_id
+       LEFT JOIN chat_members m ON m.user_id = cm.user_id
+      WHERE cm.message_id IN (${placeholders})`, ...ids);
+  const reactionRows = await all(env,
+    `SELECT r.message_id, r.user_id, r.emoji, u.name
+       FROM chat_reactions r JOIN users u ON u.id = r.user_id
+      WHERE r.message_id IN (${placeholders})
+      ORDER BY r.created_at, r.user_id`, ...ids);
+  const mentionsBy = new Map();
+  for (const r of mentionRows) {
+    if (!mentionsBy.has(r.message_id)) mentionsBy.set(r.message_id, []);
+    mentionsBy.get(r.message_id).push(
+      { user_id: r.user_id, name: r.name, handle: r.handle });
+  }
+  const reactionsBy = new Map();
+  for (const r of reactionRows) {
+    if (!reactionsBy.has(r.message_id)) reactionsBy.set(r.message_id, new Map());
+    const byEmoji = reactionsBy.get(r.message_id);
+    if (!byEmoji.has(r.emoji)) {
+      byEmoji.set(r.emoji, { emoji: r.emoji, count: 0, user_ids: [], names: [], mine: false });
+    }
+    const entry = byEmoji.get(r.emoji);
+    entry.count += 1;
+    entry.user_ids.push(r.user_id);
+    entry.names.push(r.name);
+    if (me && r.user_id === me.id) entry.mine = true;
+  }
+  return rows.map((r) => {
+    const deleted = !!r.deleted_at;
+    return {
+      id: r.id,
+      body: deleted ? null : r.body,
+      deleted,
+      is_announcement: !!r.is_announcement,
+      mention_all: !!r.mention_all,
+      mentions: mentionsBy.get(r.id) || [],
+      reactions: [...(reactionsBy.get(r.id) || new Map()).values()],
+      author: {
+        id: r.author_id, name: r.author_name, role: r.author_role,
+        handle: r.author_handle,
+      },
+      parent: r.parent_id ? {
+        id: r.parent_id,
+        author_name: r.parent_author_name,
+        body: r.parent_deleted_at ? null : r.parent_body,
+        deleted: !!r.parent_deleted_at,
+      } : null,
+      mine: !!me && r.author_id === me.id,
+      edited_at: r.edited_at,
+      created_at: r.created_at,
+    };
+  });
+}
+
+const CHAT_SELECT = `
+  SELECT msg.*, u.name AS author_name, u.role AS author_role,
+         m.handle AS author_handle,
+         p.body AS parent_body, p.deleted_at AS parent_deleted_at,
+         pu.name AS parent_author_name
+    FROM chat_messages msg
+    JOIN users u ON u.id = msg.author_id
+    LEFT JOIN chat_members m ON m.user_id = msg.author_id
+    LEFT JOIN chat_messages p ON p.id = msg.parent_id
+    LEFT JOIN users pu ON pu.id = p.author_id`;
+
+async function getChatMessage(env, id, me) {
+  const row = await one(env, `${CHAT_SELECT} WHERE msg.id = ?`, id);
+  if (!row) return null;
+  const [shape] = await chatMessageShapes(env, [row], me);
+  return shape;
+}
+
+async function handleChatMembers(env, user) {
+  requireChatUser(user);
+  const members = await chatMembers(env, user);
+  const me = members.find((m) => m.id === user.id) || null;
+  return [200, { items: members, me_handle: me ? me.handle : null }];
+}
+
+async function handleChatList(env, user, url) {
+  requireChatUser(user);
+  const members = await chatMembers(env, user);
+  const me = members.find((m) => m.id === user.id) || null;
+  const limitRaw = intOrNull(url.searchParams.get('limit'));
+  const limit = Math.min(Math.max(limitRaw || 50, 1), 100);
+  const beforeId = intOrNull(url.searchParams.get('before_id'));
+  const afterId = intOrNull(url.searchParams.get('after_id'));
+  const aroundId = intOrNull(url.searchParams.get('around_id'));
+
+  let rows;
+  let hasMoreOlder = false;
+  if (aroundId) {
+    const before = await all(env,
+      `${CHAT_SELECT} WHERE msg.id <= ? ORDER BY msg.id DESC LIMIT ?`,
+      aroundId, Math.ceil(limit / 2));
+    const after = await all(env,
+      `${CHAT_SELECT} WHERE msg.id > ? ORDER BY msg.id ASC LIMIT ?`,
+      aroundId, Math.floor(limit / 2));
+    rows = before.reverse().concat(after);
+    hasMoreOlder = rows.length > 0;
+  } else if (afterId) {
+    rows = await all(env,
+      `${CHAT_SELECT} WHERE msg.id > ? ORDER BY msg.id ASC LIMIT ?`,
+      afterId, limit);
+  } else if (beforeId) {
+    rows = await all(env,
+      `${CHAT_SELECT} WHERE msg.id < ? ORDER BY msg.id DESC LIMIT ?`,
+      beforeId, limit + 1);
+    hasMoreOlder = rows.length > limit;
+    rows = rows.slice(0, limit).reverse();
+  } else {
+    rows = await all(env,
+      `${CHAT_SELECT} ORDER BY msg.id DESC LIMIT ?`, limit + 1);
+    hasMoreOlder = rows.length > limit;
+    rows = rows.slice(0, limit).reverse();
+  }
+
+  const pinnedRow = await one(env,
+    `${CHAT_SELECT}
+      WHERE msg.is_announcement = 1 AND msg.deleted_at IS NULL
+      ORDER BY msg.id DESC LIMIT 1`);
+  const pinned = pinnedRow
+    ? (await chatMessageShapes(env, [pinnedRow], user))[0] : null;
+  const unread = await one(env,
+    `SELECT COUNT(*) AS n FROM chat_notifications
+      WHERE user_id = ? AND read_at IS NULL`, user.id);
+
+  return [200, {
+    items: await chatMessageShapes(env, rows, user),
+    has_more_older: hasMoreOlder,
+    pinned_announcement: pinned,
+    me_handle: me ? me.handle : null,
+    unread_notifications: unread ? unread.n : 0,
+  }];
+}
+
+function validChatBody(body) {
+  const text = str(body && body.body);
+  if (!text) fail(400, 'Message cannot be empty');
+  if (text.length > CHAT_MAX_BODY) {
+    fail(400, `Message must be ${CHAT_MAX_BODY} characters or less`);
+  }
+  return text;
+}
+
+async function handleChatPost(env, user, body) {
+  requireChatUser(user);
+  const text = validChatBody(body);
+  const announcement = boolVal(body.announcement);
+  if (announcement && user.role !== 'admin') {
+    fail(403, 'Only admin can post announcements');
+  }
+  let parentId = intOrNull(body.parent_id);
+  if (parentId) {
+    const parent = await one(env,
+      'SELECT id FROM chat_messages WHERE id = ?', parentId);
+    if (!parent) fail(400, 'Reply target not found');
+  } else {
+    parentId = null;
+  }
+  // Rate sanity: at most 20 messages per minute per author.
+  const recent = await one(env,
+    `SELECT COUNT(*) AS n FROM chat_messages
+      WHERE author_id = ? AND created_at > ?`,
+    user.id, new Date(Date.now() - 60000).toISOString());
+  if (recent && recent.n >= 20) {
+    fail(429, 'You are sending messages too fast — wait a moment');
+  }
+  const members = await chatMembers(env, user);
+  const { mentioned, mentionAll } = parseMentions(text, members);
+  const ts = nowIso();
+  const res = await run(env,
+    `INSERT INTO chat_messages
+       (author_id, parent_id, body, is_announcement, mention_all,
+        created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    user.id, parentId, text, announcement ? 1 : 0, mentionAll ? 1 : 0, ts, ts);
+  const messageId = lastIdOf(res);
+  for (const m of mentioned) {
+    await run(env,
+      'INSERT OR IGNORE INTO chat_mentions (message_id, user_id) VALUES (?, ?)',
+      messageId, m.id);
+  }
+  await notifyChat(env, {
+    messageId, author: user, members, mentioned, mentionAll, announcement,
+  });
+  return [201, { item: await getChatMessage(env, messageId, user) }];
+}
+
+async function handleChatEdit(env, user, id, body) {
+  requireChatUser(user);
+  const msg = await one(env, 'SELECT * FROM chat_messages WHERE id = ?', id);
+  if (!msg || msg.deleted_at) fail(404, 'Message not found');
+  if (msg.author_id !== user.id) fail(403, 'You can only edit your own messages');
+  const text = validChatBody(body);
+  const members = await chatMembers(env, user);
+  const oldMentions = await all(env,
+    'SELECT user_id FROM chat_mentions WHERE message_id = ?', id);
+  const oldIds = new Set(oldMentions.map((r) => r.user_id));
+  const { mentioned, mentionAll } = parseMentions(text, members);
+  const ts = nowIso();
+  await run(env,
+    `UPDATE chat_messages
+        SET body = ?, mention_all = ?, edited_at = ?, updated_at = ?
+      WHERE id = ?`,
+    text, mentionAll ? 1 : 0, ts, ts, id);
+  await run(env, 'DELETE FROM chat_mentions WHERE message_id = ?', id);
+  for (const m of mentioned) {
+    await run(env,
+      'INSERT OR IGNORE INTO chat_mentions (message_id, user_id) VALUES (?, ?)',
+      id, m.id);
+  }
+  // Notify only people newly mentioned by this edit (and @all if newly added).
+  const newly = mentioned.filter((m) => !oldIds.has(m.id));
+  await notifyChat(env, {
+    messageId: id, author: user, members,
+    mentioned: newly,
+    mentionAll: mentionAll && !msg.mention_all,
+    announcement: false,
+  });
+  return [200, { item: await getChatMessage(env, id, user) }];
+}
+
+async function handleChatDelete(env, user, id) {
+  requireChatUser(user);
+  const msg = await one(env, 'SELECT * FROM chat_messages WHERE id = ?', id);
+  if (!msg || msg.deleted_at) fail(404, 'Message not found');
+  if (msg.author_id !== user.id && user.role !== 'admin') {
+    fail(403, 'You can only delete your own messages');
+  }
+  const ts = nowIso();
+  await run(env,
+    `UPDATE chat_messages
+        SET body = '', deleted_at = ?, deleted_by = ?, updated_at = ?
+      WHERE id = ?`,
+    ts, user.id, ts, id);
+  await run(env, 'DELETE FROM chat_reactions WHERE message_id = ?', id);
+  return [200, { item: await getChatMessage(env, id, user) }];
+}
+
+async function handleChatReact(env, user, id, body) {
+  requireChatUser(user);
+  const emoji = str(body.emoji);
+  if (!CHAT_EMOJIS.includes(emoji)) fail(400, 'Unsupported reaction');
+  const msg = await one(env, 'SELECT * FROM chat_messages WHERE id = ?', id);
+  if (!msg || msg.deleted_at) fail(404, 'Message not found');
+  const existing = await one(env,
+    `SELECT message_id FROM chat_reactions
+      WHERE message_id = ? AND user_id = ? AND emoji = ?`,
+    id, user.id, emoji);
+  if (existing) {
+    await run(env,
+      `DELETE FROM chat_reactions
+        WHERE message_id = ? AND user_id = ? AND emoji = ?`,
+      id, user.id, emoji);
+  } else {
+    await run(env,
+      `INSERT OR IGNORE INTO chat_reactions (message_id, user_id, emoji, created_at)
+       VALUES (?, ?, ?, ?)`,
+      id, user.id, emoji, nowIso());
+  }
+  return [200, { item: await getChatMessage(env, id, user) }];
+}
+
+async function handleChatNotifications(env, user, url) {
+  requireChatUser(user);
+  const limitRaw = intOrNull(url.searchParams.get('limit'));
+  const limit = Math.min(Math.max(limitRaw || 50, 1), 100);
+  const rows = await all(env,
+    `SELECT n.id, n.type, n.read_at, n.created_at, n.message_id,
+            a.name AS actor_name, msg.body AS message_body,
+            msg.deleted_at AS message_deleted_at,
+            msg.is_announcement
+       FROM chat_notifications n
+       JOIN chat_messages msg ON msg.id = n.message_id
+       LEFT JOIN users a ON a.id = n.actor_id
+      WHERE n.user_id = ?
+      ORDER BY n.id DESC LIMIT ?`, user.id, limit);
+  const unread = await one(env,
+    `SELECT COUNT(*) AS n FROM chat_notifications
+      WHERE user_id = ? AND read_at IS NULL`, user.id);
+  return [200, {
+    items: rows.map((r) => ({
+      id: r.id, type: r.type, message_id: r.message_id,
+      actor_name: r.actor_name,
+      snippet: r.message_deleted_at ? null : String(r.message_body || '').slice(0, 140),
+      is_announcement: !!r.is_announcement,
+      read: !!r.read_at, created_at: r.created_at,
+    })),
+    unread_count: unread ? unread.n : 0,
+  }];
+}
+
+async function handleChatNotificationsRead(env, user, body) {
+  requireChatUser(user);
+  const ts = nowIso();
+  if (boolVal(body.all)) {
+    await run(env,
+      `UPDATE chat_notifications SET read_at = ?
+        WHERE user_id = ? AND read_at IS NULL`, ts, user.id);
+  } else {
+    const ids = Array.isArray(body.ids)
+      ? body.ids.map((v) => intOrNull(v)).filter(Boolean).slice(0, 200) : [];
+    if (!ids.length) fail(400, 'ids or all is required');
+    const placeholders = ids.map(() => '?').join(',');
+    await run(env,
+      `UPDATE chat_notifications SET read_at = ?
+        WHERE user_id = ? AND read_at IS NULL AND id IN (${placeholders})`,
+      ts, user.id, ...ids);
+  }
+  const unread = await one(env,
+    `SELECT COUNT(*) AS n FROM chat_notifications
+      WHERE user_id = ? AND read_at IS NULL`, user.id);
+  return [200, { ok: true, unread_count: unread ? unread.n : 0 }];
+}
+
+async function handleChatUnreadCount(env, user) {
+  requireChatUser(user);
+  const unread = await one(env,
+    `SELECT COUNT(*) AS n FROM chat_notifications
+      WHERE user_id = ? AND read_at IS NULL`, user.id);
+  return [200, { unread_count: unread ? unread.n : 0 }];
+}
+
 // ------------------------------------------------------------------ CORS/http
 
 function corsHeaders(env, request) {
@@ -2196,6 +2626,40 @@ export async function handleRequest(request, env) {
         && seg[2] === 'jobs' && idAt(3) && seg[4] === 'assign' && seg.length === 5) {
       requireRole(user, 'admin');
       return respond(await handleAssignJob(env, idAt(3), body));
+    }
+
+
+    // ---- instructor chat
+    if (method === 'GET' && path === '/api/chat/members') {
+      return respond(await handleChatMembers(env, user));
+    }
+    if (method === 'GET' && path === '/api/chat/messages') {
+      return respond(await handleChatList(env, user, url));
+    }
+    if (method === 'POST' && path === '/api/chat/messages') {
+      return respond(await handleChatPost(env, user, body));
+    }
+    if (method === 'PATCH' && seg[0] === 'api' && seg[1] === 'chat'
+        && seg[2] === 'messages' && idAt(3) && seg.length === 4) {
+      return respond(await handleChatEdit(env, user, idAt(3), body));
+    }
+    if (method === 'DELETE' && seg[0] === 'api' && seg[1] === 'chat'
+        && seg[2] === 'messages' && idAt(3) && seg.length === 4) {
+      return respond(await handleChatDelete(env, user, idAt(3)));
+    }
+    if (method === 'POST' && seg[0] === 'api' && seg[1] === 'chat'
+        && seg[2] === 'messages' && idAt(3) && seg[4] === 'reactions'
+        && seg.length === 5) {
+      return respond(await handleChatReact(env, user, idAt(3), body));
+    }
+    if (method === 'GET' && path === '/api/chat/notifications') {
+      return respond(await handleChatNotifications(env, user, url));
+    }
+    if (method === 'POST' && path === '/api/chat/notifications/read') {
+      return respond(await handleChatNotificationsRead(env, user, body));
+    }
+    if (method === 'GET' && path === '/api/chat/unread-count') {
+      return respond(await handleChatUnreadCount(env, user));
     }
 
     // ---- email outbox

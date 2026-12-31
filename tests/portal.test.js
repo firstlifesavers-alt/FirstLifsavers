@@ -993,3 +993,282 @@ test('admin creates instructor with temp password; validation errors are {error}
   });
   assert.equal(badEmail.status, 400);
 });
+
+// ------------------------------------------------------------- instructor chat
+
+import { createRequire } from 'node:module';
+const { renderChatBody } = createRequire(import.meta.url)('../docs/chat-text.js');
+
+async function makeStudent(env, adminToken) {
+  // Instructor issues a cert to a student, student claims account.
+  const inst = await makeInstructor(env, adminToken, `chat-teacher-${Date.now()}@example.com`);
+  await req(env, 'PATCH', `/api/admin/instructors/${inst.id}`,
+    { token: adminToken, body: { certificate_mode: 'free' } });
+  const cpr = await typeId(env, 'CPR-AED');
+  await qualifyInstructor(env, adminToken, inst, cpr);
+  const email = `chat-student-${Date.now()}@example.com`;
+  const cert = await req(env, 'POST', '/api/certificates', {
+    token: inst.token,
+    body: { new_student: { name: 'Chat Student', email }, certificate_type_id: cpr },
+  });
+  assert.equal(cert.status, 201, JSON.stringify(cert.json));
+  await req(env, 'POST', '/api/auth/student-claim-request', { body: { email } });
+  const claimEmail = env.DB._db.prepare(
+    "SELECT body FROM email_outbox WHERE to_email = ? AND subject LIKE '%Claim%'",
+  ).get(email);
+  assert.ok(claimEmail, 'claim email queued');
+  const tokenMatch = String(claimEmail.body).match(/token=([A-Za-z0-9_-]+)/);
+  assert.ok(tokenMatch, 'claim token in email');
+  const claim = await req(env, 'POST', '/api/auth/student-claim', {
+    body: { token: tokenMatch[1], password: 'studentpass1' },
+  });
+  assert.equal(claim.status, 200, JSON.stringify(claim.json));
+  return { token: claim.json.token, user: claim.json.user };
+}
+
+test('chat: students and pending instructors blocked, approved can post/list', async () => {
+  const env = makeEnv();
+  const admin = await setupAdmin(env);
+  const inst = await makeInstructor(env, admin.token, 'chat1@example.com');
+  const pending = await makeInstructor(env, admin.token, 'chat-pending@example.com',
+    { approve: false });
+  assert.equal(pending.login.status, 403);
+  const student = await makeStudent(env, admin.token);
+
+  for (const path of ['/api/chat/messages', '/api/chat/members',
+                      '/api/chat/notifications', '/api/chat/unread-count']) {
+    const r = await req(env, 'GET', path, { token: student.token });
+    assert.equal(r.status, 403, `${path} student blocked`);
+  }
+  const studentPost = await req(env, 'POST', '/api/chat/messages',
+    { token: student.token, body: { body: 'hi' } });
+  assert.equal(studentPost.status, 403);
+  const anon = await req(env, 'GET', '/api/chat/messages');
+  assert.equal(anon.status, 401);
+
+  const post = await req(env, 'POST', '/api/chat/messages',
+    { token: inst.token, body: { body: 'Hello instructors!' } });
+  assert.equal(post.status, 201, JSON.stringify(post.json));
+  assert.equal(post.json.item.body, 'Hello instructors!');
+  assert.ok(post.json.item.author.handle, 'author has a handle');
+
+  const list = await req(env, 'GET', '/api/chat/messages', { token: admin.token });
+  assert.equal(list.status, 200);
+  assert.equal(list.json.items.length, 1);
+  assert.ok(list.json.me_handle, 'me_handle present');
+
+  const members = await req(env, 'GET', '/api/chat/members', { token: inst.token });
+  assert.ok(members.json.items.some((m) => m.role === 'admin' && m.handle));
+  assert.ok(members.json.items.every((m) => m.handle !== 'all'));
+
+  const empty = await req(env, 'POST', '/api/chat/messages',
+    { token: inst.token, body: { body: '   ' } });
+  assert.equal(empty.status, 400);
+  const tooLong = await req(env, 'POST', '/api/chat/messages',
+    { token: inst.token, body: { body: 'x'.repeat(2001) } });
+  assert.equal(tooLong.status, 400);
+});
+
+test('chat: reply, edit own only, delete own, admin deletes any', async () => {
+  const env = makeEnv();
+  const admin = await setupAdmin(env);
+  const a = await makeInstructor(env, admin.token, 'chat-a@example.com');
+  const b = await makeInstructor(env, admin.token, 'chat-b@example.com');
+
+  const first = await req(env, 'POST', '/api/chat/messages',
+    { token: a.token, body: { body: 'First message' } });
+  const firstId = first.json.item.id;
+
+  const reply = await req(env, 'POST', '/api/chat/messages',
+    { token: b.token, body: { body: 'Replying here', parent_id: firstId } });
+  assert.equal(reply.status, 201);
+  assert.equal(reply.json.item.parent.id, firstId);
+  assert.equal(reply.json.item.parent.body, 'First message');
+
+  const editOther = await req(env, 'PATCH', `/api/chat/messages/${firstId}`,
+    { token: b.token, body: { body: 'hijack' } });
+  assert.equal(editOther.status, 403);
+  const editOwn = await req(env, 'PATCH', `/api/chat/messages/${firstId}`,
+    { token: a.token, body: { body: 'First message (fixed)' } });
+  assert.equal(editOwn.status, 200);
+  assert.equal(editOwn.json.item.body, 'First message (fixed)');
+  assert.ok(editOwn.json.item.edited_at);
+
+  const deleteOther = await req(env, 'DELETE', `/api/chat/messages/${firstId}`,
+    { token: b.token });
+  assert.equal(deleteOther.status, 403);
+
+  // Admin deletes someone else's message; placeholder keeps reply context.
+  const adminDelete = await req(env, 'DELETE', `/api/chat/messages/${firstId}`,
+    { token: admin.token });
+  assert.equal(adminDelete.status, 200);
+  assert.equal(adminDelete.json.item.deleted, true);
+  assert.equal(adminDelete.json.item.body, null);
+
+  const list = await req(env, 'GET', '/api/chat/messages', { token: a.token });
+  const replyListed = list.json.items.find((m) => m.id === reply.json.item.id);
+  assert.equal(replyListed.parent.deleted, true);
+  assert.equal(replyListed.parent.body, null);
+
+  // Delete own.
+  const ownDelete = await req(env, 'DELETE',
+    `/api/chat/messages/${reply.json.item.id}`, { token: b.token });
+  assert.equal(ownDelete.status, 200);
+  assert.equal(ownDelete.json.item.deleted, true);
+});
+
+test('chat: reactions toggle with counts and mine flag', async () => {
+  const env = makeEnv();
+  const admin = await setupAdmin(env);
+  const a = await makeInstructor(env, admin.token, 'react-a@example.com');
+  const b = await makeInstructor(env, admin.token, 'react-b@example.com');
+  const msg = await req(env, 'POST', '/api/chat/messages',
+    { token: a.token, body: { body: 'React to me' } });
+  const id = msg.json.item.id;
+
+  const bad = await req(env, 'POST', `/api/chat/messages/${id}/reactions`,
+    { token: b.token, body: { emoji: '💩' } });
+  assert.equal(bad.status, 400);
+
+  let r = await req(env, 'POST', `/api/chat/messages/${id}/reactions`,
+    { token: b.token, body: { emoji: '👍' } });
+  assert.equal(r.status, 200);
+  assert.deepEqual(
+    r.json.item.reactions.map((x) => [x.emoji, x.count, x.mine]),
+    [['👍', 1, true]]);
+
+  r = await req(env, 'POST', `/api/chat/messages/${id}/reactions`,
+    { token: admin.token, body: { emoji: '👍' } });
+  assert.equal(r.json.item.reactions[0].count, 2);
+  assert.equal(r.json.item.reactions[0].names.length, 2);
+
+  // Toggle off.
+  r = await req(env, 'POST', `/api/chat/messages/${id}/reactions`,
+    { token: b.token, body: { emoji: '👍' } });
+  assert.equal(r.json.item.reactions[0].count, 1);
+  assert.equal(r.json.item.reactions[0].mine, false);
+});
+
+test('chat: mentions, @all, notifications, no self-notification, mark read', async () => {
+  const env = makeEnv();
+  const admin = await setupAdmin(env);
+  const a = await makeInstructor(env, admin.token, 'mention-a@example.com');
+  const b = await makeInstructor(env, admin.token, 'mention-b@example.com');
+  const members = await req(env, 'GET', '/api/chat/members', { token: a.token });
+  const bMember = members.json.items.find((m) => m.id === b.id);
+  const aMember = members.json.items.find((m) => m.id === a.id);
+
+  // A mentions B and themselves; only B is notified.
+  const post = await req(env, 'POST', '/api/chat/messages', {
+    token: a.token,
+    body: { body: `Hi @${bMember.handle} and @${aMember.handle}, see https://example.com/x` },
+  });
+  assert.equal(post.status, 201);
+  assert.deepEqual(
+    post.json.item.mentions.map((m) => m.user_id).sort(),
+    [a.id, b.id].sort());
+  assert.equal(post.json.item.mention_all, false);
+
+  let notes = await req(env, 'GET', '/api/chat/notifications', { token: b.token });
+  assert.equal(notes.json.unread_count, 1);
+  assert.equal(notes.json.items[0].type, 'mention');
+  assert.equal(notes.json.items[0].message_id, post.json.item.id);
+  notes = await req(env, 'GET', '/api/chat/notifications', { token: a.token });
+  assert.equal(notes.json.unread_count, 0, 'no self-notification');
+
+  // Unknown handle: no mention, no notification.
+  const unknown = await req(env, 'POST', '/api/chat/messages',
+    { token: a.token, body: { body: 'Hi @nobody-here' } });
+  assert.deepEqual(unknown.json.item.mentions, []);
+
+  // @all notifies everyone else (admin + B), not the author.
+  const allPost = await req(env, 'POST', '/api/chat/messages',
+    { token: a.token, body: { body: '@all class tomorrow at 9' } });
+  assert.equal(allPost.json.item.mention_all, true);
+  notes = await req(env, 'GET', '/api/chat/notifications', { token: b.token });
+  assert.equal(notes.json.unread_count, 2);
+  assert.equal(notes.json.items[0].type, 'all');
+  const adminNotes = await req(env, 'GET', '/api/chat/notifications',
+    { token: admin.token });
+  assert.equal(adminNotes.json.unread_count, 1);
+  assert.equal(adminNotes.json.items[0].type, 'all');
+  const count = await req(env, 'GET', '/api/chat/unread-count', { token: a.token });
+  assert.equal(count.json.unread_count, 0);
+
+  // Mark one read, then all read.
+  const firstNoteId = notes.json.items[1].id;
+  let read = await req(env, 'POST', '/api/chat/notifications/read',
+    { token: b.token, body: { ids: [firstNoteId] } });
+  assert.equal(read.json.unread_count, 1);
+  read = await req(env, 'POST', '/api/chat/notifications/read',
+    { token: b.token, body: { all: true } });
+  assert.equal(read.json.unread_count, 0);
+
+  // Editing to add a mention notifies the newly mentioned person.
+  const plain = await req(env, 'POST', '/api/chat/messages',
+    { token: a.token, body: { body: 'plain message' } });
+  await req(env, 'PATCH', `/api/chat/messages/${plain.json.item.id}`, {
+    token: a.token, body: { body: `plain message @${bMember.handle}` },
+  });
+  notes = await req(env, 'GET', '/api/chat/notifications', { token: b.token });
+  assert.equal(notes.json.unread_count, 1);
+  assert.equal(notes.json.items[0].type, 'mention');
+});
+
+test('chat: admin announcements notify all instructors; non-admin blocked', async () => {
+  const env = makeEnv();
+  const admin = await setupAdmin(env);
+  const a = await makeInstructor(env, admin.token, 'announce-a@example.com');
+  const b = await makeInstructor(env, admin.token, 'announce-b@example.com');
+
+  const blocked = await req(env, 'POST', '/api/chat/messages', {
+    token: a.token, body: { body: 'fake announcement', announcement: true },
+  });
+  assert.equal(blocked.status, 403);
+
+  const ann = await req(env, 'POST', '/api/chat/messages', {
+    token: admin.token,
+    body: { body: 'Office closed Friday', announcement: true },
+  });
+  assert.equal(ann.status, 201);
+  assert.equal(ann.json.item.is_announcement, true);
+
+  for (const inst of [a, b]) {
+    const notes = await req(env, 'GET', '/api/chat/notifications',
+      { token: inst.token });
+    assert.equal(notes.json.unread_count, 1);
+    assert.equal(notes.json.items[0].type, 'announcement');
+  }
+  const adminNotes = await req(env, 'GET', '/api/chat/notifications',
+    { token: admin.token });
+  assert.equal(adminNotes.json.unread_count, 0, 'admin not notified of own announcement');
+
+  const list = await req(env, 'GET', '/api/chat/messages', { token: a.token });
+  assert.equal(list.json.pinned_announcement.id, ann.json.item.id);
+  assert.equal(list.json.pinned_announcement.body, 'Office closed Friday');
+});
+
+test('chat text rendering: links colored, mentions colored, mine highlighted, XSS escaped', () => {
+  const mentions = [
+    { handle: 'abe-admin', name: 'Abe Admin', user_id: 1 },
+    { handle: 'inst-b', name: 'Inst B', user_id: 2 },
+  ];
+  const html = renderChatBody(
+    'Hi @inst-b and @abe-admin @all see https://example.com/a?x=1&y=2, then <script>alert(1)</script> javascript:alert(2)',
+    mentions, 'abe-admin');
+  assert.match(html, /class="mention"[^>]*>@inst-b</);
+  assert.match(html, /class="mention mention-me"[^>]*>@abe-admin</);
+  assert.match(html, /class="mention mention-all">@all</);
+  assert.match(html,
+    /<a class="chat-link" href="https:\/\/example\.com\/a\?x=1&amp;y=2" target="_blank" rel="noopener noreferrer">/);
+  assert.doesNotMatch(html, /<script>/);
+  assert.match(html, /&lt;script&gt;/);
+  assert.doesNotMatch(html, /href="javascript:/);
+
+  const unknown = renderChatBody('Hi @stranger', mentions, 'abe-admin');
+  assert.doesNotMatch(unknown, /class="mention/);
+  assert.match(unknown, /@stranger/);
+
+  const quoted = renderChatBody('"><img src=x onerror=alert(1)>', [], null);
+  assert.doesNotMatch(quoted, /<img/);
+});

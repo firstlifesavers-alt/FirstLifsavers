@@ -267,3 +267,64 @@ CREATE TABLE IF NOT EXISTS proof_files (
   data TEXT NOT NULL,
   PRIMARY KEY (key, chunk_index)
 );
+
+-- Instructor chat (Slack-like channel for approved instructors + admin).
+-- Handles are assigned once and stored, so @mentions stay stable even if
+-- two instructors share a name.
+CREATE TABLE IF NOT EXISTS chat_members (
+  user_id INTEGER PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+  handle TEXT NOT NULL COLLATE NOCASE,
+  created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_members_handle
+  ON chat_members (handle COLLATE NOCASE);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  author_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  parent_id INTEGER REFERENCES chat_messages (id) ON DELETE SET NULL,
+  body TEXT NOT NULL DEFAULT '',
+  is_announcement INTEGER NOT NULL DEFAULT 0 CHECK (is_announcement IN (0, 1)),
+  mention_all INTEGER NOT NULL DEFAULT 0 CHECK (mention_all IN (0, 1)),
+  edited_at TEXT,
+  deleted_at TEXT,
+  deleted_by INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_created
+  ON chat_messages (created_at, id);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_parent
+  ON chat_messages (parent_id);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_announcement
+  ON chat_messages (is_announcement, id);
+
+CREATE TABLE IF NOT EXISTS chat_mentions (
+  message_id INTEGER NOT NULL REFERENCES chat_messages (id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  PRIMARY KEY (message_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_chat_mentions_user ON chat_mentions (user_id);
+
+CREATE TABLE IF NOT EXISTS chat_reactions (
+  message_id INTEGER NOT NULL REFERENCES chat_messages (id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  emoji TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (message_id, user_id, emoji)
+);
+CREATE INDEX IF NOT EXISTS idx_chat_reactions_message
+  ON chat_reactions (message_id);
+
+CREATE TABLE IF NOT EXISTS chat_notifications (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  message_id INTEGER NOT NULL REFERENCES chat_messages (id) ON DELETE CASCADE,
+  actor_id INTEGER REFERENCES users (id) ON DELETE SET NULL,
+  type TEXT NOT NULL CHECK (type IN ('mention', 'all', 'announcement')),
+  read_at TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE (user_id, message_id, type)
+);
+CREATE INDEX IF NOT EXISTS idx_chat_notifications_user
+  ON chat_notifications (user_id, read_at, created_at);

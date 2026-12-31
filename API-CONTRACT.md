@@ -103,3 +103,16 @@ Provider: Resend API if RESEND_API_KEY secret set; else stays queued. From: EMAI
 - GET /api/health -> {ok:true}
 - CORS: allow origins from ALLOWED_ORIGINS var (comma list) + localhost any port in dev; handle OPTIONS.
 - First admin: POST /api/setup/first-admin {setup_code,name,email,password} only when no admin exists and setup_code == SETUP_CODE secret; else 403/409.
+
+## Instructor chat (approved instructors + admin only; students/pending/suspended -> 403)
+Message: `{id,body(null if deleted),deleted,is_announcement,mention_all,mentions:[{user_id,name,handle}],reactions:[{emoji,count,user_ids,names,mine}],author:{id,name,role,handle},parent:{id,author_name,body,deleted}|null,mine,edited_at,created_at}`
+Handles are stable, stored in chat_members, derived from name (unique; `all` reserved).
+- GET /api/chat/members -> {items:[{id,name,role,handle,is_me}],me_handle}
+- GET /api/chat/messages?limit=&before_id=&after_id=&around_id= -> {items (ascending),has_more_older,pinned_announcement,me_handle,unread_notifications}
+- POST /api/chat/messages {body,parent_id?,announcement?} -> 201 {item}; announcement admin-only (403 otherwise); mentions/@all parsed server-side; notifications created (never for author); max 2000 chars, 20/min rate limit.
+- PATCH /api/chat/messages/:id {body} own message only; newly mentioned users notified.
+- DELETE /api/chat/messages/:id own message, or any message for admin; soft delete (body null, placeholder keeps reply context), reactions cleared.
+- POST /api/chat/messages/:id/reactions {emoji} toggles own reaction; emoji must be one of 👍 ❤️ 😂 🎉 👏 🙏 🔥 ✅.
+- GET /api/chat/notifications?limit= -> {items:[{id,type:mention|all|announcement,message_id,actor_name,snippet,is_announcement,read,created_at}],unread_count}
+- POST /api/chat/notifications/read {ids:[...]} or {all:true} -> {ok,unread_count}
+- GET /api/chat/unread-count -> {unread_count}
