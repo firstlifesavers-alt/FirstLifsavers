@@ -216,9 +216,41 @@ function statusBadge(status) {
 /* --------------------------- Small HTML helpers -------------------------- */
 
 const LOGO_SVG =
-  '<svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true">' +
-  '<rect width="32" height="32" rx="7" fill="#D3213A"/>' +
-  '<path d="M13 6h6v7h7v6h-7v7h-6v-7H6v-6h7z" fill="#fff"/></svg>';
+  '<img class="brand-mark" src="assets/favicon.svg" alt="" width="36" height="36">';
+
+/* Small stroke icons (24x24) for nav, tabs and quick actions. */
+const ICON_PATHS = {
+  home: "M3 10.5 12 3l9 7.5V21h-6v-6H9v6H3z",
+  award: "M12 15a6 6 0 1 0 0-12 6 6 0 0 0 0 12Zm-3.5 1L7 21l5-2.5L17 21l-1.5-5",
+  cert: "M5 3h14v18H5zM9 8h6M9 12h6M9 16h4",
+  users: "M16 19v-1a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v1M9 10a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm13 9v-1a4 4 0 0 0-3-3.9M15.5 2.2a4 4 0 0 1 0 7.6",
+  calendar: "M5 5h14v16H5zM5 10h14M8 3v4M16 3v4",
+  briefcase: "M3 8h18v12H3zM9 8V5h6v3M3 13h18",
+  badge: "M12 3l7 3v5c0 5-3 8-7 10-4-2-7-5-7-10V6zM9 12l2 2 4-4",
+  mail: "M3 6h18v12H3zM3 7l9 6 9-6",
+  sliders: "M5 7h9M18 7h1M5 12h3M12 12h7M5 17h11M20 17h-1M16 5v4M10 10v4M18 15v4",
+  grid: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
+  user: "M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm-7 10v-1a7 7 0 0 1 14 0v1",
+  coin: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Zm0-14v10M15 9.5c-.6-1-1.7-1.5-3-1.5-1.7 0-3 .9-3 2.2 0 3 6 1.6 6 4.1 0 1.3-1.3 2.2-3 2.2-1.4 0-2.6-.6-3.2-1.7",
+  clock: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Zm0-13v5l3 2",
+  plus: "M12 5v14M5 12h14",
+  logout: "M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9",
+  menu: "M4 7h16M4 12h16M4 17h16",
+  x: "M6 6l12 12M18 6L6 18",
+  chevron: "M9 6l6 6-6 6",
+  book: "M5 3h14v18H5zM5 17h14",
+};
+function icon(name, cls) {
+  return '<svg class="icon ' + esc(cls || "") + '" viewBox="0 0 24 24" fill="none" ' +
+    'stroke="currentColor" stroke-width="1.9" stroke-linecap="round" ' +
+    'stroke-linejoin="round" aria-hidden="true"><path d="' +
+    esc(ICON_PATHS[name] || ICON_PATHS.grid) + '"/></svg>';
+}
+function initials(name) {
+  const parts = String(name || "?").trim().split(/\s+/);
+  return ((parts[0] || "?")[0] + (parts.length > 1 ? parts[parts.length - 1][0] : ""))
+    .toUpperCase();
+}
 
 function loadingHtml() {
   return '<div class="spinner" role="status" aria-label="Loading"></div>' +
@@ -335,83 +367,219 @@ async function actAndRefresh(fn, successMessage) {
 /* ------------------------------ App shell/nav ---------------------------- */
 
 function navItemsFor(user) {
-  if (!user) {
-    return [
-      { href: "classes.html", label: "Classes", external: true },
-      { href: "#/login", label: "Log in" },
-    ];
-  }
+  if (!user) return [];
   if (user.role === "admin") {
     // One login: the admin is also an instructor. Show the admin tools AND
     // the full instructor nav (no separate instructor account needed).
-    // Students/Certificates/Classes lists show everyone for admin, with his
-    // own records included; issuing uses all types and no tokens.
     return [
-      { href: "#/dashboard", label: "Dashboard" },
-      { href: "#/admin/instructors", label: "Instructors" },
-      { href: "#/admin/qualifications", label: "Qualification approvals" },
-      { href: "#/admin/certificate-types", label: "Cert types" },
-      { href: "#/admin/emails", label: "Email" },
-      { href: "#/issue", label: "Issue certificate" },
-      { href: "#/students", label: "My students" },
-      { href: "#/certificates", label: "My certificates" },
-      { href: "#/classes", label: "My classes" },
-      { href: "#/my/qualifications", label: "My qualifications" },
-      { href: "#/jobs", label: "Jobs" },
-      { href: "#/directory", label: "Directory" },
-      { href: "#/account", label: "Account" },
+      { href: "#/dashboard", label: "Dashboard", short: "Home", icon: "home", group: "Overview", tab: true },
+      { href: "#/issue", label: "Issue certificate", short: "Issue", icon: "award", group: "Instructor", tab: true },
+      { href: "#/students", label: "My students", short: "Students", icon: "users", group: "Instructor", tab: true },
+      { href: "#/classes", label: "My classes", short: "Classes", icon: "calendar", group: "Instructor", tab: true },
+      { href: "#/certificates", label: "My certificates", icon: "cert", group: "Instructor" },
+      { href: "#/my/qualifications", label: "My qualifications", icon: "badge", group: "Instructor" },
+      { href: "#/directory", label: "Directory", icon: "book", group: "Instructor" },
+      { href: "#/admin/instructors", label: "Instructors & tokens", icon: "users", group: "Admin" },
+      { href: "#/admin/qualifications", label: "Qualification approvals", icon: "badge", group: "Admin" },
+      { href: "#/admin/certificate-types", label: "Certificate types", icon: "sliders", group: "Admin" },
+      { href: "#/jobs", label: "Jobs — post & assign", icon: "briefcase", group: "Admin" },
+      { href: "#/admin/emails", label: "Email outbox", icon: "mail", group: "Admin" },
+      { href: "#/account", label: "Account", icon: "user", group: "Account" },
     ];
   }
   if (user.role === "instructor") {
     return [
-      { href: "#/dashboard", label: "Dashboard" },
-      { href: "#/issue", label: "Issue certificate" },
-      { href: "#/students", label: "My students" },
-      { href: "#/certificates", label: "Certificates" },
-      { href: "#/classes", label: "My classes" },
-      { href: "#/my/qualifications", label: "Qualifications" },
-      { href: "#/jobs", label: "Jobs" },
-      { href: "#/directory", label: "Directory" },
-      { href: "#/tokens", label: "Tokens" },
-      { href: "#/account", label: "Account" },
+      { href: "#/dashboard", label: "Dashboard", short: "Home", icon: "home", group: "Overview", tab: true },
+      { href: "#/issue", label: "Issue certificate", short: "Issue", icon: "award", group: "Instructor", tab: true },
+      { href: "#/students", label: "My students", short: "Students", icon: "users", group: "Instructor", tab: true },
+      { href: "#/classes", label: "My classes", short: "Classes", icon: "calendar", group: "Instructor", tab: true },
+      { href: "#/certificates", label: "Certificates", icon: "cert", group: "Instructor" },
+      { href: "#/my/qualifications", label: "Qualifications", icon: "badge", group: "Instructor" },
+      { href: "#/jobs", label: "Jobs", icon: "briefcase", group: "Instructor" },
+      { href: "#/directory", label: "Directory", icon: "book", group: "Instructor" },
+      { href: "#/tokens", label: "Tokens", icon: "coin", group: "Account" },
+      { href: "#/account", label: "Account", icon: "user", group: "Account" },
     ];
   }
-  // student: deliberately minimal — certificates, password, log out.
+  // Student: deliberately simple — certificates first, classes, account.
   return [
-    { href: "#/dashboard", label: "See my certificates" },
-    { href: "#/account", label: "Change password" },
+    { href: "#/dashboard", label: "See my certificates", short: "Certificates", icon: "award", group: "Overview", tab: true },
+    { href: "classes.html", label: "Upcoming classes", short: "Classes", icon: "calendar", group: "Overview", tab: true, external: true },
+    { href: "#/account", label: "Account", short: "Account", icon: "user", group: "Account", tab: true },
   ];
 }
 
+function isNavActive(currentPath, item) {
+  if (item.external) return false;
+  const itemPath = item.href.slice(1).split("?")[0];
+  if (itemPath === "/dashboard") {
+    return currentPath === "/dashboard" || currentPath === "/" || currentPath === "";
+  }
+  return currentPath === itemPath || currentPath.startsWith(itemPath + "/");
+}
+
+function groupedNavHtml(user, currentPath, linkClass) {
+  const groups = [];
+  navItemsFor(user).forEach(function (item) {
+    let g = groups.find(function (x) { return x.name === item.group; });
+    if (!g) { g = { name: item.group, items: [] }; groups.push(g); }
+    g.items.push(item);
+  });
+  return groups.map(function (g) {
+    const isAdmin = g.name === "Admin";
+    return '<div class="nav-group' + (isAdmin ? " nav-group-admin" : "") + '">' +
+      '<div class="nav-group-title">' +
+      (isAdmin ? icon("badge") + "<span>Admin</span>" +
+        '<span class="admin-tag">Settings</span>' : esc(g.name)) +
+      "</div>" +
+      g.items.map(function (item) {
+        const active = isNavActive(currentPath, item);
+        return '<a class="' + linkClass + (active ? " active" : "") + '" href="' +
+          esc(item.href) + '"' + (active ? ' aria-current="page"' : "") + ">" +
+          icon(item.icon) + "<span>" + esc(item.label) + "</span></a>";
+      }).join("") + "</div>";
+  }).join("");
+}
+
+function brandHtml(href) {
+  return '<a class="wordmark" href="' + esc(href) + '">' + LOGO_SVG +
+    '<span class="wordmark-text">First LifeSavers' +
+    '<span class="wordmark-sub">Portal</span></span></a>';
+}
+
+function userCardHtml(user) {
+  return '<div class="user-card"><span class="avatar" aria-hidden="true">' +
+    esc(initials(user.name)) + '</span><span class="user-meta"><strong>' +
+    esc(user.name) + "</strong><span>" + esc(user.role) + "</span></span>" +
+    '<button type="button" class="icon-btn logout-btn" aria-label="Log out" title="Log out">' +
+    icon("logout") + "</button></div>";
+}
+
+const AUTH_PATHS = ["/login", "/signup-instructor", "/claim", "/setup"];
+
 function renderShell(currentPath) {
   const user = state.user;
-  const nav = navItemsFor(user).map(function (item) {
-    const active = !item.external && currentPath === item.href.slice(1);
-    return '<a href="' + esc(item.href) + '"' + (active ? ' class="active"' : "") +
-      ">" + esc(item.label) + "</a>";
-  }).join("");
-  const userChip = user
-    ? '<span class="user-chip"><strong>' + esc(user.name) + "</strong> · " +
-      esc(user.role) + '</span><button type="button" class="nav-link" id="logout-btn">Log out</button>'
-    : "";
-  document.getElementById("app").innerHTML =
-    '<header class="site-header no-print"><div class="bar">' +
-      '<a class="wordmark" href="#/dashboard"><span class="mark">' + LOGO_SVG +
-      '</span>First LifeSavers <span class="portal-tag">Portal</span></a>' +
-      '<nav class="main-nav" aria-label="Main">' + nav + userChip + "</nav>" +
-    "</div></header>" +
-    '<main class="page" id="view"></main>' +
-    '<footer class="site-footer no-print">First LifeSavers — CPR / AED / First Aid / BLS training.</footer>';
-  const logoutBtn = document.getElementById("logout-btn");
-  if (logoutBtn) {
-    logoutBtn.addEventListener("click", async function () {
+  const app = document.getElementById("app");
+
+  if (!user) {
+    // Public shell: one clear Log in button — and none at all on the
+    // login/signup/claim/setup pages themselves (no duplicate buttons).
+    const onAuthPage = AUTH_PATHS.includes(currentPath);
+    app.innerHTML =
+      '<header class="site-header public-header no-print"><div class="bar">' +
+        brandHtml("#/dashboard") +
+        '<nav class="header-actions" aria-label="Portal">' +
+          '<a class="btn btn-header-ghost" href="classes.html">Classes</a>' +
+          (onAuthPage ? "" :
+            '<a class="btn btn-login" href="#/login">Log in</a>') +
+        "</nav>" +
+      "</div></header>" +
+      '<main class="page" id="view"></main>' +
+      '<footer class="site-footer no-print">First LifeSavers — CPR / AED / First Aid / BLS training.</footer>';
+    return;
+  }
+
+  const items = navItemsFor(user);
+  const tabs = items.filter(function (i) { return i.tab; }).slice(0, 4);
+  const showMore = items.length > tabs.length;
+  const bottomTabs = tabs.map(function (item) {
+    const active = isNavActive(currentPath, item);
+    return '<a class="tab-item' + (active ? " active" : "") + '" href="' + esc(item.href) + '"' +
+      (active ? ' aria-current="page"' : "") + ">" + icon(item.icon) +
+      "<span>" + esc(item.short || item.label) + "</span></a>";
+  }).join("") + (showMore
+    ? '<button type="button" class="tab-item" id="more-btn" aria-haspopup="true" ' +
+      'aria-expanded="false">' + icon("menu") + "<span>More</span></button>"
+    : "");
+
+  app.innerHTML =
+    // Desktop: proper portal sidebar.
+    '<aside class="sidebar no-print">' +
+      '<div class="sidebar-brand">' + brandHtml("#/dashboard") + "</div>" +
+      '<nav class="sidebar-nav" aria-label="Main">' +
+        groupedNavHtml(user, currentPath, "side-link") +
+      "</nav>" +
+      '<div class="sidebar-foot">' + userCardHtml(user) + "</div>" +
+    "</aside>" +
+    // Mobile/tablet: compact top app bar.
+    '<header class="topbar no-print">' +
+      brandHtml("#/dashboard") +
+      '<div class="topbar-actions">' +
+        '<span class="avatar" aria-hidden="true">' + esc(initials(user.name)) + "</span>" +
+        '<button type="button" class="icon-btn logout-btn" aria-label="Log out" title="Log out">' +
+          icon("logout") + "</button>" +
+      "</div>" +
+    "</header>" +
+    '<div class="shell-main">' +
+      '<main class="page" id="view"></main>' +
+      '<footer class="site-footer no-print">First LifeSavers — CPR / AED / First Aid / BLS training.</footer>' +
+    "</div>" +
+    // Mobile/tablet: bottom tab bar + "More" drawer with every section.
+    '<nav class="bottom-tabs no-print" aria-label="Main">' + bottomTabs + "</nav>" +
+    '<div class="drawer-backdrop no-print" id="drawer-backdrop" hidden></div>' +
+    '<div class="drawer no-print" id="nav-drawer" role="dialog" aria-modal="true" ' +
+      'aria-label="All portal sections" hidden>' +
+      '<div class="drawer-head">' + brandHtml("#/dashboard") +
+        '<button type="button" class="icon-btn" id="drawer-close" aria-label="Close menu">' +
+          icon("x") + "</button></div>" +
+      '<nav class="drawer-nav" aria-label="All sections">' +
+        groupedNavHtml(user, currentPath, "side-link") +
+      "</nav>" +
+      '<div class="drawer-foot">' + userCardHtml(user) + "</div>" +
+    "</div>";
+
+  document.querySelectorAll(".logout-btn").forEach(function (btn) {
+    btn.addEventListener("click", async function () {
       try { await api("/api/auth/logout", { method: "POST", body: {} }); }
       catch (e) { /* session may already be gone; log out locally anyway */ }
       clearSession();
       location.hash = "#/login";
       route();
     });
+  });
+
+  const drawer = document.getElementById("nav-drawer");
+  const backdrop = document.getElementById("drawer-backdrop");
+  const moreBtn = document.getElementById("more-btn");
+  function setDrawer(open) {
+    drawer.hidden = !open;
+    backdrop.hidden = !open;
+    document.body.classList.toggle("drawer-open", open);
+    if (moreBtn) moreBtn.setAttribute("aria-expanded", String(open));
+    if (open) {
+      const close = document.getElementById("drawer-close");
+      if (close) close.focus();
+    }
   }
+  if (moreBtn) moreBtn.addEventListener("click", function () { setDrawer(true); });
+  backdrop.addEventListener("click", function () { setDrawer(false); });
+  document.getElementById("drawer-close")
+    .addEventListener("click", function () { setDrawer(false); });
+  drawer.querySelectorAll("a").forEach(function (a) {
+    a.addEventListener("click", function () { setDrawer(false); });
+  });
+  drawer.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape") setDrawer(false);
+  });
+}
+
+/* Portal home helpers: greeting banner + quick-action cards. */
+function portalHero(title, subtitle) {
+  return '<section class="portal-hero"><div class="portal-hero-text"><h1>' +
+    esc(title) + "</h1>" +
+    (subtitle ? "<p>" + esc(subtitle) + "</p>" : "") +
+    '</div><img class="portal-hero-mark" src="assets/favicon.svg" alt="" ' +
+    'width="72" height="72"></section>';
+}
+function quickActionsHtml(actions) {
+  return '<nav class="quick-actions" aria-label="Quick actions">' +
+    actions.map(function (a) {
+      return '<a class="quick-card" href="' + esc(a.href) + '">' +
+        '<span class="quick-icon">' + icon(a.icon) + "</span>" +
+        '<span class="quick-text"><strong>' + esc(a.label) + "</strong>" +
+        (a.desc ? "<span>" + esc(a.desc) + "</span>" : "") + "</span>" +
+        icon("chevron", "quick-chevron") + "</a>";
+    }).join("") + "</nav>";
 }
 
 function setView(html) {
@@ -534,31 +702,46 @@ function authCard(title, innerHtml) {
 }
 
 function viewLogin(params, query) {
-  // Students arrive here via the prominent "See my certificates" entry
-  // (classes.html / landing links use #/login?as=student).
+  // Students arrive here via the "See my certificates" entry
+  // (classes.html links use #/login?as=student).
   const asStudent = query && query.get("as") === "student";
-  const studentPanel =
-    '<section class="card student-entry">' +
-      "<h2>Students</h2>" +
+  const studentBox =
+    '<section class="student-box">' +
+      "<h2>Students — see my certificates</h2>" +
       '<p class="muted">Got a certificate from First LifeSavers? View, download ' +
-      "and print it here.</p>" +
-      '<a class="btn block btn-large" href="#/claim">See my certificates</a>' +
-      '<p class="small muted" style="margin-top:.6rem">First time? That button ' +
-      "emails you a link to set your password. Already set up? Log in below.</p>" +
+      "and print it here. First time? We'll email you a link to set your password.</p>" +
+      '<a class="btn secondary block btn-large" href="#/claim">See my certificates</a>' +
     "</section>";
   setView(
-    '<div class="auth-wrap">' +
-    (asStudent ? studentPanel : "") +
-    '<div class="card"><h1>' + (asStudent ? "Student log in" : "Log in") + "</h1>" +
-    '<form id="login-form" novalidate><div class="alert" role="alert"></div>' +
-    fieldHtml("Email", inputHtml("email", "email", "", ' required autocomplete="email"')) +
-    fieldHtml("Password", inputHtml("password", "password", "", ' required autocomplete="current-password"')) +
-    '<button type="submit" class="btn block">Log in</button></form>' +
-    '<hr style="border:0;border-top:1px solid var(--border);margin:1.2rem 0">' +
-    '<p class="small">New instructor? <a href="#/signup-instructor">Apply for an instructor account</a></p>' +
-    '<p class="small">Just looking for a class? <a href="classes.html">See upcoming classes</a></p>' +
-    "</div>" +
-    (asStudent ? "" : studentPanel) +
+    '<div class="auth-shell">' +
+      '<section class="auth-intro">' +
+        '<img class="auth-mark" src="assets/favicon.svg" alt="" width="64" height="64">' +
+        "<h1>Welcome to the<br>First LifeSavers Portal</h1>" +
+        "<p>Certificates, classes, students and renewals — in one place.</p>" +
+        '<ul class="auth-points">' +
+          "<li>" + icon("award") + "<span>Issue and renew certificates</span></li>" +
+          "<li>" + icon("calendar") + "<span>Open classes and take sign-ups</span></li>" +
+          "<li>" + icon("clock") + "<span>See expirations before they lapse</span></li>" +
+        "</ul>" +
+      "</section>" +
+      '<div class="auth-main">' +
+        '<div class="card auth-card"><h1>' +
+          (asStudent ? "Student log in" : "Log in") + "</h1>" +
+          '<p class="muted">' + (asStudent
+            ? "Log in with the email and password you set up."
+            : "Instructors, admin and students — use your portal email and password.") +
+          "</p>" +
+          '<form id="login-form" novalidate><div class="alert" role="alert"></div>' +
+          fieldHtml("Email", inputHtml("email", "email", "", ' required autocomplete="email" inputmode="email"')) +
+          fieldHtml("Password", inputHtml("password", "password", "", ' required autocomplete="current-password"')) +
+          '<button type="submit" class="btn block btn-large">Log in</button></form>' +
+          '<div class="auth-links">' +
+            '<p class="small">New instructor? <a href="#/signup-instructor">Apply for an instructor account</a></p>' +
+            '<p class="small">Just looking for a class? <a href="classes.html">See upcoming classes</a></p>' +
+          "</div>" +
+        "</div>" +
+        studentBox +
+      "</div>" +
     "</div>");
   bindForm(document.getElementById("login-form"), async function (form) {
     const data = collect(form);
@@ -794,13 +977,17 @@ async function viewAdminDashboard(seq) {
   const data = await api("/api/admin/dashboard");
   if (!stillCurrent(seq)) return;
   const c = data.counts || {};
-  setView(pageHead("Admin dashboard",
-      '<a class="btn" href="#/issue">Issue certificate</a>' +
-      '<a class="btn secondary" href="#/students">My students</a>' +
-      '<a class="btn secondary" href="#/certificates">My certificates</a>' +
-      '<a class="btn secondary" href="#/classes">My classes</a>') +
-    '<p class="muted">You are logged in as admin and instructor in one account — ' +
-    "use the instructor links above to teach and issue certificates (all types, no tokens).</p>" +
+  setView(portalHero("Welcome back, " + state.user.name,
+      "Admin and instructor in one account — teach, issue certificates " +
+      "(all types, no tokens), and run the portal from here.") +
+    quickActionsHtml([
+      { href: "#/issue", label: "Issue certificate", desc: "Create a certificate for a student", icon: "award" },
+      { href: "#/students", label: "My students", desc: "Students, notes and certificates", icon: "users" },
+      { href: "#/classes", label: "My classes", desc: "Classes and sign-ups", icon: "calendar" },
+      { href: "#/certificates?filter=expiring30", label: "Expiring soon", desc: "Renewals coming due", icon: "clock" },
+      { href: "#/admin/qualifications?status=pending", label: "Approvals", desc: "Instructor qualification proofs", icon: "badge" },
+      { href: "#/jobs", label: "Jobs", desc: "Classes that need an instructor", icon: "briefcase" },
+    ]) +
     '<div class="grid stats">' +
       statCard("Pending instructors", c.pending_instructors, "#/admin/instructors?status=pending", true) +
       statCard("Pending qualifications", c.pending_qualifications, "#/admin/qualifications?status=pending", true) +
@@ -830,8 +1017,15 @@ async function viewInstructorDashboard(seq) {
   // Keep the cached user (nav/account) in sync with token state.
   saveUser(Object.assign({}, state.user,
     { token_balance: tokens.balance, certificate_mode: tokens.mode }));
-  setView(pageHead("Welcome, " + state.user.name,
-      '<a class="btn" href="#/issue">Issue certificate</a>') +
+  setView(portalHero("Welcome back, " + state.user.name,
+      "Your teaching portal — issue certificates, manage students and " +
+      "classes, and stay ahead of expirations.") +
+    quickActionsHtml([
+      { href: "#/issue", label: "Issue certificate", desc: "Create a certificate for a student", icon: "award" },
+      { href: "#/students", label: "My students", desc: "Students, notes and certificates", icon: "users" },
+      { href: "#/classes", label: "My classes", desc: "Classes and sign-ups", icon: "calendar" },
+      { href: "#/certificates?filter=expiring30", label: "Expiring soon", desc: "Renewals coming due", icon: "clock" },
+    ]) +
     '<div class="grid stats">' +
       statCard(tokens.mode === "tokens" ? "Token balance" : "Certificate mode",
         tokens.mode === "tokens" ? tokens.balance : "Free", "#/tokens",
@@ -858,7 +1052,12 @@ async function viewStudentDashboard(seq) {
   const data = await api("/api/certificates?filter=all");
   if (!stillCurrent(seq)) return;
   const certs = data.items || [];
-  setView(pageHead("See my certificates") +
+  setView(portalHero("Hello, " + state.user.name,
+      "Here are your First LifeSavers certificates — view, download and print them anytime.") +
+    quickActionsHtml([
+      { href: "#/dashboard", label: "See my certificates", desc: "Your certificates and expiry dates", icon: "award" },
+      { href: "classes.html", label: "Upcoming classes", desc: "Book your next class or renewal", icon: "calendar" },
+    ]) +
     (certs.length
       ? '<section class="card">' + certificatesTable(certs, {}) + "</section>"
       : emptyHtml("No certificates yet",

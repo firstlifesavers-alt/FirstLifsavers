@@ -9,23 +9,23 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="styles.css">
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23D3213A'/%3E%3Cpath d='M13 6h6v7h7v6h-7v7h-6v-7H6v-6h7z' fill='white'/%3E%3C/svg%3E">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="assets/favicon.svg">
+  <meta name="theme-color" content="#182945">
 </head>
 <body>
   <!-- Standalone preview of the certificate design with DEMO data.
        This markup intentionally mirrors certificateHtml() in app.js and uses
        the same styles.css classes, so the sample is the real design. -->
-  <header class="site-header no-print">
+  <header class="site-header public-header no-print">
     <div class="bar">
       <a class="wordmark" href="index.html#/dashboard">
-        <span class="mark" aria-hidden="true">
-          <svg width="30" height="30" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#D3213A"/><path d="M13 6h6v7h7v6h-7v7h-6v-7H6v-6h7z" fill="#fff"/></svg>
-        </span>
-        First LifeSavers <span class="portal-tag">Portal</span>
+        <img class="brand-mark" src="assets/favicon.svg" alt="" width="34" height="34">
+        <span class="wordmark-text">First LifeSavers<span class="wordmark-sub">Portal</span></span>
       </a>
-      <nav class="main-nav" aria-label="Portal">
-        <a href="index.html#/login?as=student">See my certificates</a>
-        <a href="classes.html">Classes</a>
+      <nav class="header-actions" aria-label="Portal">
+        <a class="btn btn-header-ghost" href="classes.html">Classes</a>
+        <a class="btn btn-login" href="index.html#/login?as=student">See my certificates</a>
       </nav>
     </div>
   </header>
